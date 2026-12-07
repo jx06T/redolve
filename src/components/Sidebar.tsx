@@ -7,6 +7,7 @@ import { TAXONOMY_SEED_DATA } from '../../worker/data/taxonomy-seed';
 import { STATUS_FILTER_ITEMS } from '../config/constants';
 import { formatProblemCode, getTaxonomyPath } from './StatusBadge';
 import { CustomSelect } from './CustomSelect';
+import { SwitchRow } from './SwitchRow';
 
 interface SidebarProps {
   onSelectProblemOutline?: (problemId: string) => void;
@@ -31,6 +32,8 @@ export const Sidebar: React.FC<SidebarProps> = ({ onSelectProblemOutline, scope,
     activeProblemId,
     sidebarCollapsed,
     toggleSidebarCollapsed,
+    notesVisible,
+    setNotesVisible,
     taxonomies:storeTaxonomies,
     taxonomyCounts:storeCounts,
   } = useStore();
@@ -183,6 +186,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ onSelectProblemOutline, scope,
             );
           })}
         </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <p className="text-xs font-semibold text-text-muted">顯示選項</p>
+        <SwitchRow label="顯示筆記" checked={notesVisible} onChange={setNotesVisible}/>
       </div>
 
       {/* Subject Taxonomy Topic Filter */}

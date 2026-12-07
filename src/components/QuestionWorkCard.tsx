@@ -82,21 +82,20 @@ function WorkBody({content,onChanged,onStarred,onRemoved,onNext,readOnly=false}:
       <p className="mt-2 text-xs text-text-muted">這個帳號名稱會顯示於你貢獻的題目、筆跡和筆記，不使用 email。</p>
       <button disabled={busy||!name.trim()} onClick={()=>void act(async()=>{await sharingApi('/me/public-profile','PUT',{display_name:name.trim()});setHasProfile(true);})} className="mt-3 rounded-xl bg-primary px-4 py-2 text-sm text-white disabled:opacity-40">儲存名稱並開始</button>
       {profileError&&<p role="alert" className="mt-2 text-xs text-status-eraser">{profileError}</p>}
-    </section>}
-    {content.layers.length>0&&<div className="mb-3 flex flex-wrap gap-2">{content.layers.map(l=><button key={l.id}
+    </section>}</>,
+    referenceControls:content.layers.length>0&&<div className="mb-3 flex flex-wrap gap-2">{content.layers.map(l=><button key={l.id}
       aria-pressed={!layerHidden(l)}
       onClick={()=>setHidden(p=>({...p,[l.id]:!layerHidden(l)}))}
-      className="rounded-xl border border-border-subtle px-3 py-2 text-xs aria-pressed:bg-primary/10 aria-pressed:border-primary/20 aria-pressed:text-primary">{l.author} · 參考筆跡</button>)}</div>}
-</>,
+      className="rounded-xl border border-border-subtle px-3 py-2 text-xs aria-pressed:bg-primary/10 aria-pressed:border-primary/20 aria-pressed:text-primary">{l.author} · 參考筆跡</button>)}</div>,
     references:content.layers.filter(l=>l.ink&&!layerHidden(l)).map(l=>l.ink!),
+    referenceNotes:content.layers.filter(l=>l.notes).map(l=><details key={l.id} className="mt-3 rounded-2xl bg-page-bg p-3">
+      <summary className="cursor-pointer text-sm">{l.author} · {l.notes.slice(0,60)}{l.notes.length>60?'…':''}</summary>
+      <p className="mt-2 whitespace-pre-wrap text-sm">{l.notes}</p></details>),
     afterNotes:<>{(error||((state.status==='error'||state.status==='conflict'||state.storageFailed)&&state.error))&&<p role="alert" className="mt-3 text-sm text-[#95582F]">{error||state.error}</p>}
     {state.status==='conflict'&&<div className="mt-2 space-y-2 text-xs"><p className="text-text-muted">本機作業已保留；部分修改無法自動合併。</p>
       <button onClick={()=>downloadWorkDraft(state.ink,state.notes)} className="rounded-xl border border-border-subtle px-3 py-2">下載本機作業</button>
       <button disabled={busy} onClick={()=>void act(async()=>{setCloud(await controller.loadCloud());})} className="ml-2 rounded-xl border border-border-subtle px-3 py-2">核對雲端版本</button>
     </div>}
-    {content.layers.filter(l=>l.notes).map(l=><details key={l.id} className="mt-3 rounded-2xl bg-page-bg p-3">
-      <summary className="cursor-pointer text-sm">{l.author} · {l.notes.slice(0,60)}{l.notes.length>60?'…':''}</summary>
-      <p className="mt-2 whitespace-pre-wrap text-sm">{l.notes}</p></details>)}
     {content.saved&&!content.saved.source.available&&<p className="mt-2 text-xs text-text-muted">來源目前無法存取；你的已存版本與訂正仍保留。</p>}
 </>,
   };
@@ -171,6 +170,6 @@ export function QuestionWorkCard({kind,id,collectionId,onChanged,onStarred,onRem
 function WorkPreview({content}:{content:WorkContent}) {
   const account=useStore(s=>s.currentUser?.id||'');
   const item:Item={id:content.saved?.saved.id||content.shared!.entry.id,user_id:account,type:'problem',topic_id:content.topic,source:content.title,keywords:content.saved?.snapshot.source_tags||content.shared?.source.keywords||null,keyword_tokens:null,image_url:content.image,draw_data:JSON.stringify(content.work.ink),typed_notes:content.work.notes,status:content.saved?.saved.status as Item['status']||content.shared?.progress?.status||'unsolved',review_count:content.saved?.saved.review_count||content.shared?.progress?.review_count||0,vector_clock:null,created_at:'',updated_at:''};
-  const work:ProblemCardWork={image:content.image,saveInk:()=>{},saveNotes:()=>{},toggleStatus:async()=>{},toggleArchive:async()=>{},reload:async()=>{},copyText:()=>workService.copyText(content.ref),references:content.layers.flatMap(l=>l.ink&&!l.legacy?[l.ink]:[]),label:<p className="mt-3 text-xs text-text-muted">{content.collectionTitle} · {content.provider}</p>,afterNotes:<>{content.layers.filter(l=>l.notes).map(l=><details key={l.id} className="mt-2 rounded-xl bg-page-bg p-3"><summary className="cursor-pointer text-xs">{l.author} · 參考筆記</summary><p className="mt-2 whitespace-pre-wrap text-sm">{l.notes}</p></details>)}</>};
+  const work:ProblemCardWork={image:content.image,saveInk:()=>{},saveNotes:()=>{},toggleStatus:async()=>{},toggleArchive:async()=>{},reload:async()=>{},copyText:()=>workService.copyText(content.ref),references:content.layers.flatMap(l=>l.ink&&!l.legacy?[l.ink]:[]),label:<p className="mt-3 text-xs text-text-muted">{content.collectionTitle} · {content.provider}</p>,referenceNotes:<>{content.layers.filter(l=>l.notes).map(l=><details key={l.id} className="mt-2 rounded-xl bg-page-bg p-3"><summary className="cursor-pointer text-xs">{l.author} · 參考筆記</summary><p className="mt-2 whitespace-pre-wrap text-sm">{l.notes}</p></details>)}</>};
   return <ProblemCard problem={item} work={work} readOnly streamSearch/>;
 }

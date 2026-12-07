@@ -30,6 +30,8 @@ interface StoreState {
   darkMode: boolean;
   activeProblemId: string | null;
   sidebarCollapsed: boolean;
+  notesVisible: boolean;
+  notesVisibilityRevision: number;
   uploadModalOpen: boolean;
   mobileDrawerOpen: boolean;
 
@@ -76,6 +78,7 @@ interface StoreState {
   setActiveProblemId: (problemId: string | null) => void;
   setSidebarCollapsed: (collapsed: boolean) => void;
   toggleSidebarCollapsed: () => void;
+  setNotesVisible: (visible: boolean) => void;
 
   // In-Page Search Actions
   setInPageSearchQuery: (query: string) => void;
@@ -124,6 +127,8 @@ export const useStore = create<StoreState>()(
       darkMode: false,
       activeProblemId: null,
       sidebarCollapsed: false,
+      notesVisible: true,
+      notesVisibilityRevision: 0,
       uploadModalOpen: false,
       mobileDrawerOpen: false,
 
@@ -224,6 +229,7 @@ export const useStore = create<StoreState>()(
       setActiveProblemId: (activeProblemId) => set(state => state.activeProblemId === activeProblemId ? state : { activeProblemId }),
       setSidebarCollapsed: (sidebarCollapsed) => set({ sidebarCollapsed }),
       toggleSidebarCollapsed: () => set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed })),
+      setNotesVisible: (notesVisible) => set((state) => ({ notesVisible, notesVisibilityRevision: state.notesVisibilityRevision + 1 })),
 
       setInPageSearchQuery: (query) => set({ inPageSearchQuery: query }),
       registerInPageMatch: (id) => set((state) => {
@@ -377,6 +383,7 @@ export const useStore = create<StoreState>()(
         selectedTopicId: state.selectedTopicId,
         selectedStatus: state.selectedStatus,
         sidebarCollapsed: state.sidebarCollapsed,
+        notesVisible: state.notesVisible,
         darkMode: state.darkMode,
         toolbarPosition: state.toolbarPosition,
         toolbarOrientation: state.toolbarOrientation,

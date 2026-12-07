@@ -22,10 +22,10 @@ interface ProblemCardHeaderProps {
   problemIndex?: number;
   readOnly?: boolean;
   isReloading: boolean;
-  inkVisible: boolean;
+  notesVisible: boolean;
   isExporting: boolean;
   onReload: () => void;
-  onToggleInk: () => void;
+  onToggleNotes: () => void;
   onExport: () => void;
   onOpenShareModal?: () => void;
   copyText?:()=>Promise<string>;
@@ -43,10 +43,10 @@ export const ProblemCardHeader: React.FC<ProblemCardHeaderProps> = ({
   problemIndex,
   readOnly = false,
   isReloading,
-  inkVisible,
+  notesVisible,
   isExporting,
   onReload,
-  onToggleInk,
+  onToggleNotes,
   onExport,
   onOpenShareModal,
   onOpenDeleteModal,
@@ -143,16 +143,16 @@ export const ProblemCardHeader: React.FC<ProblemCardHeaderProps> = ({
           <RotateCw className={`w-4 h-4 ${isReloading ? 'animate-spin text-primary' : ''}`} />
         </button>
 
-        {/* Ink Hide/Show Toggle */}
+        {/* Unified handwritten and typed notes visibility */}
         <button
           type="button"
-          onClick={onToggleInk}
-          aria-label={inkVisible ? '隱藏筆跡 (二刷原題)' : '顯示筆跡'}
-          className={`p-2 rounded-xl text-text-muted hover:text-text-main hover:bg-neutral-100 active:scale-95 transition-all ${!inkVisible ? 'text-accent-500 font-semibold bg-accent-50 ' : ''
-            }`}
-          title={inkVisible ? '隱藏筆跡 (二刷原題)' : '顯示筆跡'}
+          onClick={onToggleNotes}
+          aria-label={notesVisible ? '隱藏筆記' : '顯示筆記'}
+          aria-pressed={notesVisible}
+          className="p-2 rounded-xl text-text-muted hover:text-text-main hover:bg-neutral-100 active:scale-95 transition-all aria-pressed:text-primary"
+          title={notesVisible ? '隱藏筆記（文字與手寫筆跡）' : '顯示筆記（文字與手寫筆跡）'}
         >
-          {inkVisible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4 text-accent-500" />}
+          {notesVisible ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
         </button>
 
         {/* Export High-Res PNG Button */}

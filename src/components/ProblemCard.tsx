@@ -42,7 +42,7 @@ export type ProblemCardWork={
   image:string;saveInk:(data:DrawData)=>void;saveNotes:(notes:string)=>void;
   toggleStatus:()=>Promise<void | boolean>;toggleArchive:()=>Promise<void>;reload:()=>Promise<void>;
   copyText?:()=>Promise<string>;remove?:()=>void;share?:()=>void;
-  references?:DrawData[];label:React.ReactNode;notesLabel?:string;syncStatus?:React.ReactNode;beforeWorkspace?:React.ReactNode;afterNotes?:React.ReactNode;footerActions?:React.ReactNode;reloadLabel?:string;
+  references?:DrawData[];referenceControls?:React.ReactNode;referenceNotes?:React.ReactNode;label:React.ReactNode;notesLabel?:string;syncStatus?:React.ReactNode;beforeWorkspace?:React.ReactNode;afterNotes?:React.ReactNode;footerActions?:React.ReactNode;reloadLabel?:string;
 };
 interface ProblemCardProps {
   work?:ProblemCardWork;onAddToCollection?:()=>void;
@@ -86,6 +86,8 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
     unregisterInPageMatch,
     inPageMatches,
     inPageCurrentIndex,
+    notesVisible: globalNotesVisible,
+    notesVisibilityRevision,
   } = useStore();
 
   const { toggleStatus, toggleArchive, saveDrawData, saveTypedNotes, deleteItem } = useProblemActions();
@@ -105,7 +107,10 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
 
   const offlineSeq = useRef(itemInkSeq(problem));
   const [isResolved, setIsResolved] = useState<boolean>(problem.status === 'resolved');
-  const [inkVisible, setInkVisible] = useState<boolean>(true);
+  const [notesOverride, setNotesOverride] = useState<{ revision: number; visible: boolean } | null>(null);
+  // Single-question overrides last until the next global action. Deriving this
+  // during render also gives newly mounted/virtualized cards the current choice.
+  const notesVisible = notesOverride?.revision === notesVisibilityRevision ? notesOverride.visible : globalNotesVisible;
   const [isExporting, setIsExporting] = useState<boolean>(false);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState<boolean>(false);
@@ -376,7 +381,7 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
       setIsExporting(true);
       showToast('正在合成高清訂正圖檔...', 'info', 2000);
       const filename = `redolve_${problem.topic_id || 'problem'}_${problem.id.substring(0, 8)}.png`;
-      await exportProblemAsImage(imageUrl, inkVisible ? problem.draw_data : null, filename);
+      await exportProblemAsImage(imageUrl, notesVisible ? problem.draw_data : null, filename);
       showToast('錯題卡片已順利導出！', 'success', 2500);
     } catch (err) {
       console.error('Export failed:', err);
@@ -488,10 +493,10 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
           problemIndex={problemIndex}
           readOnly={readOnly}
           isReloading={isReloading}
-          inkVisible={inkVisible}
+          notesVisible={notesVisible}
           isExporting={isExporting}
           onReload={handleReloadProblem}
-          onToggleInk={() => setInkVisible((prev) => !prev)}
+          onToggleNotes={() => setNotesOverride({ revision: notesVisibilityRevision, visible: !notesVisible })}
           onExport={handleExport}
           onOpenShareModal={work?work.share:()=>setIsShareModalOpen(true)}
           onOpenDeleteModal={work?undefined:()=>setIsDeleteModalOpen(true)}
@@ -521,6 +526,7 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
         )}
 
         {work?.beforeWorkspace}
+        {notesVisible && work?.referenceControls}
         {/* Unified Image & Calculation Scratchpad Workspace */}
         <ProblemCardWorkspace
           editorVersion={editorVersion}
@@ -536,7 +542,7 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
           penWidth={penWidth}
           eraserActive={eraserActive}
           readOnly={workspaceReadOnly}
-          inkVisible={inkVisible}
+          inkVisible={notesVisible}
           onSaveDraw={handleSaveDraw}
           onOpenLightbox={() => setIsLightboxOpen(true)}
         />
@@ -558,6 +564,7 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
         )}
 
         {/* Typed Notes & Calculation Summary Section (Auto-resizing) */}
+        <div hidden={!notesVisible}>
         <TextareaAutosize
           ref={notesRef}
           onCompositionStart={()=>beginWorkInteraction(compositionToken.current)}
@@ -573,6 +580,8 @@ export const ProblemCard: React.FC<ProblemCardProps> = ({
           maxRows={12}
           className="w-full mt-3 p-2.5 rounded-xl bg-surface border border-border-subtle text-xs text-text-main placeholder:text-text-muted focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary transition-all resize-none leading-relaxed"
         />
+        {work?.referenceNotes}
+        </div>
 
         {work?.afterNotes}
         {owned.state&&(owned.state.status==='conflict'||owned.state.status==='error')&&<div className="mt-3 space-y-2 text-xs text-text-muted">
