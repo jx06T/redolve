@@ -3,6 +3,23 @@ export const sourceLabels:Record<StudySource,string>={owned:'我上傳',saved:'�
 export function readSource(value:string|null):StudySource {
   return value==='saved'||value==='contributing'?value:'owned';
 }
+const searchFilterKeys = ['q', 'subject_id', 'topic_id', 'status', 'tag', 'exclude_self', 'exclude_archived', 'starred'] as const;
+export function searchResultStudyUrl(params:URLSearchParams, id:string) {
+  const next = new URLSearchParams(params);
+  next.set('focus', id); next.delete('view'); next.delete('from');
+  if (searchFilterKeys.some(key => next.get(key)?.trim())) next.set('from', 'search');
+  return '/study?' + next;
+}
+export function hasStudySearchFilters(params:URLSearchParams) {
+  // Existing links and saved PWA reading positions may predate the origin marker.
+  return !!params.get('q')?.trim() || params.get('from') === 'search' && searchFilterKeys.some(key => params.get(key)?.trim());
+}
+export function clearStudySearchFilters(params:URLSearchParams) {
+  const next = new URLSearchParams(params);
+  for (const key of searchFilterKeys) next.delete(key);
+  next.delete('from'); next.delete('view'); next.delete('focus');
+  return next;
+}
 export function readerLocationKey(location:{key:string;pathname:string;search:string}) {
   // Direct document navigation can reuse the router's "default" history key.
   return JSON.stringify([location.key,location.pathname,location.search]);
@@ -19,6 +36,7 @@ export function studyResumeUrl(account:string):string|null {
   for(const key of ['source','subject_id','topic_id','status','tag','collection_id','exclude_self','exclude_archived','starred','q','focus']){
     const value=raw.get(key);if(value&&value.length<=500)safe.set(key,value);
   }
+  if(raw.get('from')==='search')safe.set('from','search');
   safe.set('source',readSource(safe.get('source')));
   return '/study?'+safe;
 }
