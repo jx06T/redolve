@@ -3,6 +3,12 @@ import { sign, verify } from 'hono/jwt';
 import bcrypt from 'bcryptjs';
 import { Bindings, Variables, ApiKeyRow, UserRow } from '../types';
 
+/** External keys contain 144 random bits; store only their SHA-256 digest. */
+export async function hashExternalApiKey(token:string):Promise<string> {
+  const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token)));
+  return `sha256:${Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('')}`;
+}
+
 export function getJwtSecret(env: Bindings): string {
   const secret = env.JWT_SECRET || env.BETTER_AUTH_SECRET;
   if (!secret) throw new Error('JWT_SECRET is required');
@@ -84,6 +90,9 @@ export async function resolveAuthCredentials(
         }
       }
     }
+  } else if (authHeader && authHeader.startsWith('Bearer rda_')) {
+    // External learning keys are deliberately only accepted by /api/v1.
+    return { userId: null, userEmail: null, viaCookie: false };
   } else if (authHeader && authHeader.startsWith('Bearer ')) {
     // 2. JWT Session / Token Header
     const token = authHeader.replace('Bearer ', '').trim();

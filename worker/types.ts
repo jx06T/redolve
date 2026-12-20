@@ -15,6 +15,7 @@ export interface Bindings {
   GEMINI_ANALYSIS_REPORT_MODEL?: string;
   GEMINI_ANALYSIS_FOLLOWUP_MODEL?: string;
   GEMINI_CORRECTION_MODEL?: string;
+  GEMINI_PRACTICE_GENERATION_MODEL?: string;
   BETTER_AUTH_SECRET?: string;
   JWT_SECRET?: string;
   /** Comma-separated Google account emails with admin access. Replaces ADMIN_SECRET. */
@@ -36,6 +37,7 @@ export interface Bindings {
 
 export interface Variables {
   userId: string;
+  externalKeyPrefix?: string;
   /** Only set by authorizedImage after all route permission checks pass. */
   revalidatedImage?: boolean;
   /** Authenticated user's Google email, resolved by authMiddleware. */

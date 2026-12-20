@@ -52,12 +52,13 @@ export class GeminiService implements AIService {
   selectAnalysisQuestions(input: Parameters<AIService['selectAnalysisQuestions']>[0]) { return this.analysis.select(input); }
   analyzeLearning(input: Parameters<AIService['analyzeLearning']>[0]) { return this.analysis.report(input); }
   followupLearning(input: Parameters<AIService['followupLearning']>[0]) { return this.analysis.followup(input); }
+  generatePracticeQuestions(input: Parameters<AIService['generatePracticeQuestions']>[0]) { return this.analysis.generate(input); }
   private apiKey: string;
   private preferredModel: string;
   private aiClient: GoogleGenAI | null = null;
 
   constructor(apiKey: string, modelName = 'gemini-3.1-flash-lite', analysisModel = DEFAULT_GEMINI_STUDY_MODEL, correctionModel = DEFAULT_GEMINI_STUDY_MODEL,
-    analysisRoles?: { selection?: string; followup?: string }) {
+    analysisRoles?: { selection?: string; followup?: string; generation?: string }) {
     this.apiKey = apiKey;
     this.preferredModel = modelName;
     this.analysis = new GeminiAnalysis(apiKey, analysisModel, analysisRoles);

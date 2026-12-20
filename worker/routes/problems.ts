@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { authorizedImage } from '../services/authorizedImage';
 import { bodyLimit } from 'hono/body-limit';
 import { Bindings, Variables, ItemRow, TaxonomyNode } from '../types';
@@ -197,14 +197,7 @@ problemsRouter.post(
 );
 
 // 1. Upload Problem (FormData) -> R2 + D1 + Background AI Tagging
-problemsRouter.post(
-  '/',
-  authMiddleware,
-  bodyLimit({
-    maxSize: 15 * 1024 * 1024, // 15MB strict body limit before parsing
-    onError: (c) => c.json({ error: { code: 'PAYLOAD_TOO_LARGE', message: '請求 payload 過大，單檔上限為 15MB' } }, 413),
-  }),
-  async (c) => {
+export async function uploadProblem(c:Context<{Bindings:Bindings;Variables:Variables}>) {
     const userId = c.get('userId');
 
     const uploadLimit = await c.env.UPLOAD_LIMITER.limit({ key: `upload:${userId}` });
@@ -232,9 +225,24 @@ problemsRouter.post(
     return c.json({ error: { code: 'INVALID_FILE_TYPE', message: '不支援的圖片格式，請上傳 JPEG、PNG 或 WebP 圖片' } }, 400);
   }
 
+  const externalKey=c.get('externalKeyPrefix');
+  if(externalKey&&body['collection_id']&&body['collection_id']!=='private')return c.json({error:{code:'INVALID_DESTINATION',message:'外部 AI 只能上傳私人錯題'}},400);
+  if(externalKey&&body['tag_result'])return c.json({error:{code:'INVALID_REQUEST',message:'外部上傳後可透過辨識資料接口補充題文'}},400);
+  const imageArrayBuffer = await file.arrayBuffer();
+  let uploadId:string|null=null,uploadHash:string|null=null;
+  if(externalKey){
+    const requested=body['id'];
+    if(typeof requested!=='string'||!/^[-\w]{1,100}$/.test(requested))return c.json({error:{code:'INVALID_REQUEST',message:'請提供唯一上傳 id'}},400);
+    if(body['topic_id']&& (typeof body['topic_id']!=='string'||!await c.env.DB.prepare('SELECT id FROM taxonomies WHERE id=? AND (user_id IS NULL OR user_id=?)').bind(body['topic_id'],userId).first()))return c.json({error:{code:'INVALID_TOPIC',message:'分類無效'}},400);
+    if(body['source']!==undefined&&(typeof body['source']!=='string'||body['source'].length>2000))return c.json({error:{code:'INVALID_REQUEST',message:'出處無效'}},400);
+    uploadId=requested;
+    const bytesHash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',imageArrayBuffer)),b=>b.toString(16).padStart(2,'0')).join('');
+    uploadHash=JSON.stringify([bytesHash,fileType,body['topic_id']||null,body['source']||null]);
+    const previous=await c.env.DB.prepare('SELECT item_id,request_hash FROM external_upload_operations WHERE id=? AND user_id=?').bind(uploadId,userId).first<{item_id:string;request_hash:string}>();
+    if(previous)return previous.request_hash===uploadHash?c.json({id:previous.item_id,questionId:`owned:${previous.item_id}`,status:'accepted'},200):c.json({error:{code:'CONFLICT',message:'上傳 id 已使用'}},409);
+  }
   const problemId = crypto.randomUUID();
   const imageKey = `images/${userId}/${problemId}.jpg`;
-  const imageArrayBuffer = await file.arrayBuffer();
 
   // Store in R2 Bucket
   await c.env.STORAGE.put(imageKey, imageArrayBuffer, {
@@ -270,13 +278,15 @@ problemsRouter.post(
         `INSERT INTO items (id, user_id, type, topic_id, keywords, keyword_tokens, source, image_url, draw_data, status, review_count, vector_clock, updated_at, created_at)
          VALUES (?, ?, 'problem', ?, ?, ?, ?, ?, NULL, ?, 0, NULL, ?, ?)`
       ).bind(problemId, userId, initialTopicId, initialKeywords, initialKeywordTokens,
-        (body['source'] as string) || 'iOS Shortcut', imageKey, initialStatus, now, now),
+        (body['source'] as string) || (externalKey?'外部 AI':'iOS Shortcut'), imageKey, initialStatus, now, now),
       c.env.DB.prepare('INSERT INTO asset_refs (id, asset_id, item_id, role) VALUES (?, ?, ?, ?)')
         .bind(`item:${problemId}`, imageKey, problemId, 'source_image'),
+      ...(uploadId?[c.env.DB.prepare('INSERT INTO external_upload_operations(id,user_id,item_id,key_prefix,request_hash,created_at) VALUES(?,?,?,?,?,?)').bind(uploadId,userId,problemId,externalKey,uploadHash,now)]:[]),
     ]);
   } catch (error) {
     // The object has no D1 owner if the transaction rolled back.
     await c.env.STORAGE.delete(imageKey).catch(() => undefined);
+    if(uploadId){const previous=await c.env.DB.prepare('SELECT item_id,request_hash FROM external_upload_operations WHERE id=? AND user_id=?').bind(uploadId,userId).first<{item_id:string;request_hash:string}>();if(previous)return previous.request_hash===uploadHash?c.json({id:previous.item_id,questionId:`owned:${previous.item_id}`,status:'accepted'},200):c.json({error:{code:'CONFLICT',message:'上傳 id 已使用'}},409);}
     throw error;
   }
 
@@ -363,16 +373,17 @@ problemsRouter.post(
   }
 
   const requestedDestination = typeof body['collection_id'] === 'string' ? body['collection_id'] : undefined;
-  const usePrivateOnly = body['collection_id'] === 'private';
+  const usePrivateOnly = !!externalKey || body['collection_id'] === 'private';
   const preference = requestedDestination || usePrivateOnly ? null : await c.env.DB.prepare(
     'SELECT default_collection_id FROM user_upload_preferences WHERE user_id=?'
   ).bind(userId).first<{ default_collection_id: string | null }>();
   const destination = usePrivateOnly ? null : requestedDestination || preference?.default_collection_id || null;
   const join = destination ? await addOwnedItem(c.env,destination,problemId,userId) : null;
-  return c.json({ id: problemId, status: 'processing',
+  return c.json({ id: problemId, ...(externalKey?{questionId:`owned:${problemId}`}:{ }), status: 'processing',
     destination: destination ? {collection_id:destination,join} : {collection_id:null,join:null},
   }, 200);
-});
+}
+problemsRouter.post('/',authMiddleware,bodyLimit({maxSize:15*1024*1024,onError:c=>c.json({error:{code:'PAYLOAD_TOO_LARGE',message:'請求 payload 過大，單檔上限為 15MB'}},413)}),uploadProblem);
 
 // 2. Cursor-based Pagination List
 problemsRouter.get('/', optionalAuthMiddleware, async (c) => {

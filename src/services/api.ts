@@ -308,11 +308,11 @@ export async function fetchApiKeys(): Promise<{ keys: ApiKeyItem[] }> {
   return res.json();
 }
 
-export async function createApiKey(description?: string): Promise<{ key: string; key_prefix: string }> {
+export async function createApiKey(description?: string, access: 'shortcut' | 'read' | 'write' = 'shortcut'): Promise<{ key: string; key_prefix: string }> {
   const res = await requestApi(`${API_BASE}/keys`, {
     method: 'POST',
     headers: getAuthHeaders(),
-    body: JSON.stringify({ description }),
+    body: JSON.stringify({ description, access }),
   });
   if (!res.ok) throw new Error('Failed to create API key');
   return res.json();

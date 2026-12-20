@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Navigate, useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useSearchParams } from 'react-router-dom';
 import { useStore } from '../store/useStore';
 import { PracticeQuestionCard } from '../components/PracticeQuestionCard';
 import { PracticeRoundSummary } from '../components/PracticeRoundSummary';
@@ -46,6 +46,7 @@ export function PracticeAnalysisView() {
   const current = session?.questions[index];
   return <div className="mx-auto max-w-6xl space-y-5 pb-8 text-text-main">
     <div className="flex flex-wrap items-center gap-3"><h1 className="mr-auto text-xl font-semibold">原題練習</h1>
+      {!session&&<Link className={button} to={`/practice/sets${subject?'?subject='+encodeURIComponent(subject):''}${subject&&recommended.length?'&questions='+encodeURIComponent(recommended.join(',')):''}`}>練習題組 / AI 出題</Link>}
       {session && <button className={button} onClick={() => { setSession(null); }}>離開練習</button>}
     </div>
     {!!pending.length && <div role="status" className="rounded-2xl border border-border-subtle bg-surface p-4 text-sm">

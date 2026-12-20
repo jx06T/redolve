@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { authMiddleware } from '../middleware/auth';
 import type { Bindings, Variables } from '../types';
@@ -26,7 +26,7 @@ studyProgressRouter.onError((error, c) => {
   if (/no such table:\s*study_progress_(plans|preferences|operations)\b/i.test(String(error))) return c.json({ error: '學習計畫尚未啟用', code: 'PROGRESS_SCHEMA_PENDING' }, 503);
   throw error;
 });
-async function list(db: D1Database, user: string, operationIds: string[] = []) {
+export async function listStudyProgress(db: D1Database, user: string, operationIds: string[] = []) {
   // One snapshot reconciles accepted operations and counts together: lost HTTP
   // responses must not make a durable local +1 count twice after reload.
   const result = await db.batch([
@@ -36,13 +36,13 @@ async function list(db: D1Database, user: string, operationIds: string[] = []) {
   ]);
   return { plans: (result[0].results as Row[]).map(publicPlan), preferences: preferences(result[1].results[0] as Record<string, unknown> || null), acknowledged: ((result[2]?.results || []) as { id: string }[]).map(row => row.id) };
 }
-studyProgressRouter.get('/', async c => c.json(await list(c.env.DB, c.get('userId'))));
+studyProgressRouter.get('/', async c => c.json(await listStudyProgress(c.env.DB, c.get('userId'))));
 studyProgressRouter.post('/sync', async c => {
   const b = await c.req.json().catch(() => null);
   if (!object(b) || !Array.isArray(b.operation_ids) || b.operation_ids.length > 2000 || !b.operation_ids.every(validProgressId)) return c.json({ error: '同步格式無效' }, 400);
-  return c.json(await list(c.env.DB, c.get('userId'), b.operation_ids));
+  return c.json(await listStudyProgress(c.env.DB, c.get('userId'), b.operation_ids));
 });
-studyProgressRouter.post('/plans', async c => {
+export async function createStudyProgress(c:Context<{Bindings:Bindings;Variables:Variables}>) {
   const b = await c.req.json().catch(() => null), user = c.get('userId'), now = Date.now();
   if (!object(b) || !validProgressId(b.id) || !validProgressMetadata(b) || b.created_at !== undefined && (typeof b.created_at !== 'number' || !Number.isSafeInteger(b.created_at) || b.created_at < 0 || b.created_at > now + 300000)) return c.json({ error: '請輸入名稱、單位與有效目標' }, 400);
   await c.env.DB.prepare(`INSERT INTO study_progress_plans(id,user_id,name,unit,target_count,created_at,updated_at) SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM study_progress_plans WHERE user_id=? AND deleted_at IS NULL)<100 ON CONFLICT(id) DO NOTHING`).bind(b.id, user, String(b.name).trim(), String(b.unit).trim(), b.target_count, b.created_at ?? now, now, user).run();
@@ -50,8 +50,9 @@ studyProgressRouter.post('/plans', async c => {
   if (!row) return c.json({ error: '已達計畫上限或無法建立此計畫' }, 409);
   if (row.deleted_at !== null) return c.json({ error: '計畫已移除', current: null }, 410);
   return c.json({ plan: publicPlan(row) });
-});
-studyProgressRouter.patch('/plans/:id', async c => {
+}
+studyProgressRouter.post('/plans', createStudyProgress);
+export async function patchStudyProgress(c:Context<{Bindings:Bindings;Variables:Variables}>) {
   const b = await c.req.json().catch(() => null), user = c.get('userId');
   if (!object(b) || !object(b.patch) || !object(b.base)) return c.json({ error: '修改格式無效' }, 400);
   const patch = b.patch, base = b.base, keys = Object.keys(patch);
@@ -69,8 +70,9 @@ studyProgressRouter.patch('/plans/:id', async c => {
     if (result.meta.changes) return c.json({ plan: { ...publicPlan(row), ...patch, updated_at: now, row_version: row.row_version + 1 } });
   }
   return c.json({ error: '計畫正在更新，請重試' }, 503);
-});
-studyProgressRouter.post('/plans/:id/step', async c => {
+}
+studyProgressRouter.patch('/plans/:id',patchStudyProgress);
+export async function stepStudyProgress(c:Context<{Bindings:Bindings;Variables:Variables}>) {
   const b = await c.req.json().catch(() => null), user = c.get('userId'), id = c.req.param('id'), now = Date.now();
   if (!object(b) || !validProgressId(b.operation_id) || ![1, -1].includes(Number(b.delta)) || typeof b.delta !== 'number') return c.json({ error: '計次格式無效' }, 400);
   const result = await c.env.DB.batch([
@@ -85,7 +87,8 @@ studyProgressRouter.post('/plans/:id/step', async c => {
   if (row.deleted_at !== null) return c.json({ error: '計畫已移除', current: null }, 410);
   if (!receipt || receipt.plan_id !== id || receipt.delta !== b.delta) return c.json({ error: '操作識別已使用，請重新同步' }, 409);
   return c.json({ plan: publicPlan(row), effect: receipt.effect });
-});
+}
+studyProgressRouter.post('/plans/:id/step',stepStudyProgress);
 studyProgressRouter.delete('/plans/:id', async c => {
   const b = await c.req.json().catch(() => null), user = c.get('userId');
   if (!object(b) || !object(b.base)) return c.json({ error: '刪除格式無效' }, 400);

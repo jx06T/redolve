@@ -1,4 +1,5 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import type { PersonalQuestionRef } from '../../src/types/learning';
 import { bodyLimit } from 'hono/body-limit';
 import type { Bindings, Variables, TaxonomyNode } from '../types';
 import { authMiddleware } from '../middleware/auth';
@@ -59,8 +60,8 @@ learningRouter.post('/:kind/:id/confirm', async c => {
 });
 
 // Explicit, read-only preview. User adoption goes through the same versioned PATCH as edits.
-learningRouter.post('/:kind/:id/preview', async c => {
-  const uid = c.get('userId'), ref = refFromPath(c.req.param('kind'), c.req.param('id'));
+export async function previewLearningRecognition(c:Context<{Bindings:Bindings;Variables:Variables}>,ref:PersonalQuestionRef) {
+  const uid = c.get('userId');
   const current = await readLearningQuestion(c.env.DB, uid, ref);
   if (!c.env.GEMINI_API_KEY) return c.json({ error: { code: 'AI_UNAVAILABLE', message: '目前無法使用 AI 辨識，可先手動修改' } }, 503);
   if (!c.env.UPLOAD_LIMITER || !(await c.env.UPLOAD_LIMITER.limit({ key: `learning-preview:${uid}` })).success)
@@ -82,4 +83,5 @@ learningRouter.post('/:kind/:id/preview', async c => {
   const data = normalizeRecognition(result, ref.kind === 'saved');
   if (ref.kind === 'saved') data.personal = current.personal;
   return c.json({ ...current, ...data });
-});
+}
+learningRouter.post('/:kind/:id/preview', c=>previewLearningRecognition(c,refFromPath(c.req.param('kind'),c.req.param('id'))));

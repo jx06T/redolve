@@ -28,7 +28,7 @@ async function inspectCycle(db: D1Database, uid: string, scope: PracticeScope) {
   let state = stateRows.results[0] as unknown as State | undefined;
   if (!state) {
     const legacy = await db.prepare(`SELECT id,created_at,stats_json FROM analysis_reports INDEXED BY idx_analysis_completed_subject
-      WHERE user_id=? AND subject_id=? AND status='complete' AND topic_id IS NULL ORDER BY created_at DESC,id DESC LIMIT 1`)
+      WHERE user_id=? AND subject_id=? AND status='complete' AND topic_id IS NULL AND prompt_version!='external-v1' ORDER BY created_at DESC,id DESC LIMIT 1`)
       .bind(uid, scope.subjectId).first<{ id: string; created_at: string; stats_json: string }>();
     const prior = legacy ? (await db.prepare(`SELECT a.source_key key,r.learning_question_id id,a.revision_id revisionId,
       CASE WHEN LENGTH(json_extract(r.content_json,'$.ocrText'))>0 THEN 1 ELSE 0 END prepared

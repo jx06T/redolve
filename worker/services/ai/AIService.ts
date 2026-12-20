@@ -15,6 +15,7 @@ export interface TagResult {
 }
 
 export interface AIService {
+  generatePracticeQuestions(input: import('./practiceGenerationPrompt').GenerationInput): Promise<{questions:unknown;model:string}>;
   suggestWeaknesses(input: import('./correctionPrompts').CorrectionContext & { excluded: string[]; reviewOfAttempt?: boolean; attemptAnswer?: unknown; organizeNotes?: boolean }): Promise<import('../../../src/types/learning').ErrorReason[]>;
   recognizeCorrection(imageBytes: ArrayBuffer, input: import('./correctionPrompts').CorrectionContext): Promise<{ data: import('../../../src/types/learning').LearningData; model: string }>;
   selectAnalysisQuestions(input: { stats: import('../../../src/types/analysis').AnalysisStats; catalog: AnalysisCatalogEntry[]; question?: string; catalogPreviewLimited?: boolean; errorTagCounts?: AnalysisErrorTagCount[]; weaknessTrends?: WeaknessTrend[];

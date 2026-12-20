@@ -45,11 +45,12 @@ export interface AnalysisEvidence { id: string; ref: PersonalQuestionRef; revisi
 export interface AnalysisFinding {
   kind?: 'unit_performance' | 'error_pattern' | 'other';
   title: string; explanation: string; evidenceIds: string[]; metricIds: string[]; practiceQuestionIds?: string[];
+  weaknessIds?: string[]; suggestedAction?: string;
 }
 export interface AnalysisInterpretation { overview?: string; findings: AnalysisFinding[] }
 export interface AnalysisReport { id: string; status: 'pending' | 'complete' | 'failed'; stats: AnalysisStats;
   interpretation: AnalysisInterpretation | null; evidence: AnalysisEvidence[]; createdAt: string; detailExpiresAt: string; expired: boolean; error: string | null;
-  model?: string | null; catalogQuestions?: number }
+  model?: string | null; catalogQuestions?: number; source?: {provider:string;model:string | null} }
 export interface AnalysisSubjectSummary { id: string; label: string; questions: number; prepared: number; confirmed: number; attempts: number; correct: number;
   latestReport: { id: string; createdAt: string; status: string } | null }
 export interface AnalysisReply { text: string; evidenceIds: string[] }

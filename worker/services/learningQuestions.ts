@@ -62,6 +62,7 @@ export interface LearningWrite {
   expectedSourceVersion: string;
   data: LearningData;
   correctionId?: string;
+  externalChange?: { id:string;keyPrefix:string;requestHash:string };
 }
 export interface RecognitionTags { topic_id: string | null; keywords: string[]; keyword_tokens: string[] }
 
@@ -146,6 +147,9 @@ export async function saveLearningQuestion(db: D1Database, uid: string, ref: Per
   ];
   if (write.correctionId) statements.push(db.prepare(`UPDATE learning_corrections SET adopted_revision_id=? WHERE id=? AND user_id=? AND ${gate}`)
     .bind(revisionId, write.correctionId, uid, ...gateArgs));
+  if (write.externalChange) statements.push(db.prepare(`INSERT INTO external_question_changes(id,user_id,item_id,saved_ref_id,base_row_version,source_version,revision_id,key_prefix,created_at,request_hash)
+    SELECT ?,?,?,?,?,?,?,?,?,? WHERE ${gate}`).bind(write.externalChange.id,uid,ref.kind==='owned'?ref.itemId:null,ref.kind==='saved'?ref.savedRefId:null,
+      write.expectedRowVersion,write.expectedSourceVersion,revisionId,write.externalChange.keyPrefix,new Date().toISOString(),write.externalChange.requestHash,...gateArgs));
   if (ref.kind === 'owned') {
     statements.push(db.prepare(`INSERT INTO item_texts(item_id,user_id,source_content_seq,ocr_text,text_origin)
       SELECT id,user_id,content_seq+1,?,? FROM items WHERE id=? AND user_id=? AND ${gate}

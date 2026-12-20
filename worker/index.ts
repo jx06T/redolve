@@ -23,6 +23,7 @@ import { practiceRouter } from './routes/practice';
 import { analysisRouter } from './routes/analysis';
 import { cleanupAnalysis } from './services/personalAnalysis';
 import { externalAiTest, EXTERNAL_AI_TEST_PATH } from './routes/externalAiTest';
+import { externalLearningRouter, practiceSetAppRouter } from './routes/externalLearning';
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
@@ -66,6 +67,8 @@ app.route('/api/question-stars', questionStarsRouter);
 app.route('/api/learning', learningRouter);
 app.route('/api/practice', practiceRouter);
 app.route('/api/analysis', analysisRouter);
+app.route('/api/v1', externalLearningRouter);
+app.route('/api/study-sets', practiceSetAppRouter);
 app.route('/api/progress-plans', studyProgressRouter);
 app.route('/api', collectionsRouter);
 app.route('/api/subscriptions', subscriptionsRouter);

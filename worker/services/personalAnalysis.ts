@@ -249,9 +249,11 @@ export async function getAnalysis(db: D1Database, uid: string, id: string): Prom
   const row = await db.prepare('SELECT * FROM analysis_reports WHERE user_id=? AND id=?').bind(uid, id).first<Record<string, string | null>>();
   if (!row) throw new PracticeError(404, '找不到分析報告');
   const expired = Date.parse(row.detail_expires_at!) <= Date.now(), stalled = row.status === 'pending' && Date.parse(row.lease_until!) < Date.now();
+  const external = row.prompt_version==='external-v1' ? await db.prepare('SELECT provider,model FROM external_report_metadata WHERE report_id=?').bind(id).first<{provider:string;model:string}>() : null;
   return { id: row.id!, status: stalled ? 'failed' : row.status as AnalysisReport['status'], stats: JSON.parse(row.stats_json!),
     interpretation: !expired && row.interpretation_json ? JSON.parse(row.interpretation_json) : null,
     evidence: !expired && row.evidence_json ? JSON.parse(row.evidence_json) : [], createdAt: row.created_at!, detailExpiresAt: row.detail_expires_at!, expired,
     model: row.model_version,
+    ...(external ? {source:external} : {}),
     error: stalled ? '上次產生未完成，可手動重試' : row.error };
 }

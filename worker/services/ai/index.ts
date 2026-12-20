@@ -12,7 +12,8 @@ export function createAIService(env: Bindings): AIService {
   const analysisModel = analysisReportModel(env);
   const correctionModel = correctionRecognitionModel(env);
   const roles = { selection: env.GEMINI_ANALYSIS_SELECTION_MODEL?.trim() || defaultAnalysisModel(env),
-    followup: env.GEMINI_ANALYSIS_FOLLOWUP_MODEL?.trim() || defaultAnalysisModel(env) };
+    followup: env.GEMINI_ANALYSIS_FOLLOWUP_MODEL?.trim() || defaultAnalysisModel(env),
+    generation: env.GEMINI_PRACTICE_GENERATION_MODEL?.trim() || defaultAnalysisModel(env) };
 
   switch (provider) {
     case 'gemini':

@@ -20,6 +20,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
   const { showToast, currentUser, setAuthModalOpen } = useStore();
   const [newKey, setNewKey] = useState<string | null>(null);
   const [description, setDescription] = useState<string>('');
+  const [access, setAccess] = useState<'shortcut' | 'read' | 'write'>('read');
   const [isCopied, setIsCopied] = useState<boolean>(false);
   const [revokeKeyTarget, setRevokeKeyTarget] = useState<string | null>(null);
 
@@ -32,7 +33,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
       return;
     }
     try {
-      const res = await createApiKey(description.trim() || 'iPad 捷徑 Key');
+      const res = await createApiKey(description.trim() || (access === 'shortcut' ? 'iPad 捷徑 Key' : '外部 AI Key'), access);
       setNewKey(res.key);
       setDescription('');
       await loadKeys();
@@ -73,9 +74,9 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
             <Key className="w-5 h-5" />
           </div>
           <div>
-            <h3 className="text-base font-semibold">iOS 捷徑 API Key 管理</h3>
+            <h3 className="text-base font-semibold">API Key 管理</h3>
             <p className="text-xs text-text-muted">
-              產生傳輸金鑰供 iPad / iPhone 捷徑將照片拍完直接 POST 上傳至 Redolve
+              管理 iOS 捷徑與外部 AI 的獨立金鑰
             </p>
           </div>
         </div>
@@ -129,6 +130,14 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
         <h4 className="text-xs font-semibold text-text-muted uppercase tracking-wider">
           新增 API 金鑰
         </h4>
+        <label className="block text-xs text-text-muted">用途與權限
+          <select value={access} onChange={e => setAccess(e.target.value as typeof access)} className="block w-full mt-2 rounded-xl border border-border-subtle bg-surface px-3 py-2 text-sm text-text-main">
+            <option value="read">外部 AI · 唯讀</option>
+            <option value="write">外部 AI · 讀寫</option>
+            <option value="shortcut">iOS 捷徑</option>
+          </select>
+        </label>
+        {access !== 'shortcut' && <a className="text-xs underline text-primary" href="/api/v1/openapi.json" target="_blank" rel="noreferrer">OpenAPI 規格</a>}
         <div className="flex items-center space-x-3">
           <input
             type="text"
@@ -167,6 +176,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
                 <div>
                   <div className="text-xs font-semibold text-text-main">
                     {k.description || '無備註'}
+                    <span className="ml-2 text-text-muted font-normal">{k.access === 'read' ? '唯讀' : k.access === 'write' ? '讀寫' : '捷徑'}</span>
                   </div>
                   <div className="text-[11px] font-mono text-text-muted mt-0.5">
                     前綴: {k.key_prefix}••••••••
@@ -190,7 +200,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
       <ConfirmModal
         isOpen={Boolean(revokeKeyTarget)}
         title="撤銷 API Key"
-        message="確定要撤銷此 API Key 嗎？使用此 Key 的 iOS 捷徑將無法再上傳錯題。"
+        message="確定要撤銷此 API Key 嗎？使用此 Key 的工具將失去存取權限。"
         confirmText="確定撤銷"
         cancelText="取消"
         isDestructive={true}

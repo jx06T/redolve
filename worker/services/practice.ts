@@ -91,7 +91,7 @@ export function presentAttempt(row: AttemptRow): PracticeAttempt {
     answeredAt: String(row.answered_at), receivedAt: String(row.received_at), timeQuality: row.time_quality as PracticeAttempt['timeQuality'],
     usedOriginalImage: row.used_original_image === 1, supersedesAttemptId: row.supersedes_attempt_id as string | null, voidedAt: row.voided_at as string | null };
 }
-export async function submitAttempt(db: D1Database, uid: string, raw: AttemptInput): Promise<PracticeAttempt> {
+export async function submitAttempt(db: D1Database, uid: string, raw: AttemptInput, sourceKeyPrefix?: string): Promise<PracticeAttempt> {
   if (!raw || ['id','questionId','revisionId','sessionId','sessionItemId'].some(k => typeof raw[k as keyof AttemptInput] !== 'string' ||
     !/^[\w-]{1,200}$/.test(String(raw[k as keyof AttemptInput]))) || typeof raw.clientTimezone !== 'string' || raw.clientTimezone.length > 100 ||
     typeof raw.clientAnsweredAt !== 'string' || !Number.isFinite(Date.parse(raw.clientAnsweredAt)) || typeof raw.usedOriginalImage !== 'boolean' ||
@@ -124,6 +124,9 @@ export async function submitAttempt(db: D1Database, uid: string, raw: AttemptInp
       JSON.stringify(basis), raw.clientAnsweredAt, answeredAt, now, raw.clientTimezone, adjusted ? 'adjusted' : 'client', raw.usedOriginalImage ? 1 : 0,
       hash, raw.supersedesAttemptId ?? null, raw.supersedesAttemptId ?? null, raw.supersedesAttemptId ?? null, uid);
   const statements = [insert];
+  if (sourceKeyPrefix) statements.push(db.prepare(`INSERT OR IGNORE INTO external_attempt_sources(attempt_id,key_prefix)
+    SELECT id,? FROM practice_attempts WHERE id=? AND user_id=? AND request_hash=? AND received_at=?`)
+    .bind(sourceKeyPrefix,raw.id,uid,hash,now));
   if (old) statements.push(db.prepare(`UPDATE practice_attempts SET voided_at=? WHERE id=? AND user_id=? AND voided_at IS NULL
     AND EXISTS(SELECT 1 FROM practice_attempts WHERE id=? AND user_id=? AND supersedes_attempt_id=?)`).bind(now, old.id, uid, raw.id, uid, old.id));
   await db.batch(statements);

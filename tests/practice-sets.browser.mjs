@@ -1,0 +1,61 @@
+// Run against a local production preview at port 4183.
+import { chromium } from '../.wrangler/qa/python/playwright/driver/package/index.mjs';
+import assert from 'node:assert/strict';
+const browser=await chromium.launch({headless:true,channel:'msedge'});
+try {
+  const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:'block'});
+  const submissions=[],keyRequests=[],errors=[];
+  let list=[],set,run;
+  const question={id:'entry1',questionId:'text:q1',revisionId:null,origin:'ai',weaknessIds:[],tags:['代數'],explanation:'計算結果為五。',imageUrl:null,
+    content:{ocrText:'計算 2+3',questionType:'single_choice',options:[{id:'A',label:'A',text:'5'},{id:'B',label:'B',text:'6'}],correctAnswer:{kind:'choice',optionIds:['A']}}};
+  await context.route(url=>['fonts.googleapis.com','fonts.gstatic.com'].includes(url.hostname),route=>route.abort());
+  await context.route('**/api/**',async route=>{
+    const path=new URL(route.request().url()).pathname,method=route.request().method();
+    let result={keys:[],invitations:[],collections:[],isAdmin:false,default_collection_id:null};
+    if(path.endsWith('/auth/me'))result={user:{id:'test-user',name:'測試帳號',email:'user@example.test'}};
+    else if(path.endsWith('/taxonomy'))result={tree:[{id:'math',label:'數學',children:[]}],counts:{},customNodes:[]};
+    else if(path.endsWith('/me/public-profile'))result={profile:{display_name:'測試帳號'}};
+    else if(path.endsWith('/dashboard'))result={summary:{total:0,resolved:0,unsolved:0,processing:0},subjects:[],top_unsolved_topics:[]};
+    else if(path==='/api/keys'&&method==='POST'){const body=route.request().postDataJSON();keyRequests.push(body);result={key:'rda_example_fictional',key_prefix:'rda_example'};}
+    else if(path==='/api/keys')result={keys:[]};
+    else if(path.endsWith('/practice-sets/generate')){
+      const body=route.request().postDataJSON();assert.equal(body.subjectId,'math');set={id:body.id,subjectId:'math',title:body.title,settings:body.settings,version:1,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),questions:[question,{...question,id:'entry2',questionId:'text:q2',content:{ocrText:'計算 3+4',questionType:'calculation',options:[],correctAnswer:{kind:'text',text:'7'}}}]};
+      list=[{...set,questionCount:2,lastCompletedAt:null}];result=set;
+    }else if(path.endsWith('/practice-sets'))result={items:list,nextCursor:null};
+    else if(path.endsWith('/runs')&&method==='POST'){run={id:route.request().postDataJSON().id,setId:set.id,startedAt:new Date().toISOString(),completedAt:null};result=run;}
+    else if(path.endsWith('/attempts')&&method==='POST'){submissions.push(route.request().postDataJSON());result=run;}
+    else if(path.endsWith('/complete'))result={...run,completedAt:new Date().toISOString(),summary:{correct:2,incorrect:0,skipped:0,durationMs:2000},responses:submissions.map(s=>({...s,result:'correct'}))};
+    else if(set&&path.endsWith(`/practice-sets/${set.id}`))result=set;
+    await route.fulfill({json:result});
+  });
+  const page=await context.newPage();page.on('pageerror',error=>errors.push(error.message));
+  await page.goto('http://127.0.0.1:4183/practice?subject=math',{waitUntil:'networkidle'});
+  await page.getByRole('link',{name:'練習題組 / AI 出題'}).click();
+  await page.getByRole('heading',{name:'AI 生成練習'}).waitFor();
+  await page.getByLabel('題組名稱').fill('測試生成題組');
+  await page.getByRole('button',{name:'生成題組',exact:true}).click();
+  await page.getByText('計算 2+3',{exact:true}).waitFor();
+  assert.equal(await page.getByText('正解',{exact:false}).count(),0);
+  await page.getByRole('radio',{name:'A 5'}).check();
+  await page.getByRole('button',{name:'下一題',exact:true}).click();
+  await page.getByLabel('本次答案').fill('7');
+  await page.getByRole('button',{name:'上一題',exact:true}).click();
+  assert.ok(await page.getByRole('radio',{name:'A 5'}).isChecked());
+  await page.getByRole('button',{name:'核對答案',exact:true}).click();
+  await page.getByText('正解',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'下一題',exact:true}).click();
+  await page.getByRole('button',{name:'答對',exact:true}).click();
+  await page.getByRole('button',{name:'確認提交',exact:true}).click();
+  await page.getByRole('heading',{name:'練習完成'}).waitFor();
+  assert.equal(submissions.length,2);assert.deepEqual(submissions[0].answer,{kind:'choice',optionIds:['A']});assert.equal(submissions[1].selfResult,'correct');
+  assert.equal(submissions[0].revisits,1);assert.ok(submissions.every(s=>s.durationMs>=0));
+  await page.getByRole('button',{name:'返回題組'}).click();await page.getByRole('heading',{name:'測試生成題組'}).waitFor();
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
+  await page.goto('http://127.0.0.1:4183/settings#profile',{waitUntil:'networkidle'});
+  await page.getByRole('heading',{name:'API Key 管理'}).waitFor();
+  const access=page.getByLabel('用途與權限');assert.equal(await access.inputValue(),'read');
+  await access.selectOption('write');await page.getByRole('button',{name:'生成 Key'}).click();await page.getByText('rda_example_fictional',{exact:true}).waitFor();
+  assert.equal(keyRequests[0].access,'write');assert.deepEqual(errors,[]);
+  console.log('Mobile practice set generation, navigation, review, result and scoped-key creation passed.');
+  await context.close();
+}finally{await browser.close();}

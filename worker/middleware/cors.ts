@@ -32,7 +32,7 @@ export const corsMiddleware = cors({
     // Reject unknown origins
     return null;
   },
-  allowHeaders: ['Content-Type', 'Authorization', 'If-None-Match'],
+  allowHeaders: ['Content-Type', 'Authorization', 'If-None-Match', 'Idempotency-Key'],
   exposeHeaders: ['ETag', 'X-Redolve-Collection-Version'],
   allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   credentials: true,

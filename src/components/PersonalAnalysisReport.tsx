@@ -2,6 +2,7 @@ import { ArrowRight, BarChart3, ChevronDown, Search, NotebookPen } from 'lucide-
 import { AnalysisCitations } from './AnalysisCitations';
 import { ExpandableAnalysisText } from './ExpandableAnalysisText';
 import { RichText } from './RichText';
+import { Link } from 'react-router-dom';
 import type { AnalysisMetric, AnalysisReport, AnalysisStats } from '../types/analysis';
 
 const button = 'min-h-11 rounded-xl border border-border-subtle bg-surface px-4 py-2 text-sm disabled:opacity-40';
@@ -117,7 +118,7 @@ export function PersonalAnalysisReport({ report, busy, onPractice, onReload }: {
   return <section className="space-y-7 rounded-3xl border border-border-subtle bg-surface p-5 md:p-7" aria-label="分析報告">
     <section aria-label="報告總覽" className="space-y-4">
       <header className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="text-lg font-semibold">{report.stats.cycle?.kind === 'baseline' ? '首次學習基準' : report.stats.cycle ? '階段總結' : '報告總覽'}</h2><p className="mt-1 text-xs leading-6 text-text-muted">{report.stats.cycle ? `${report.stats.cycle.kind === 'baseline' ? '截至' : `自 ${new Date(report.stats.from).toLocaleDateString()} 至`} ${new Date(report.stats.cutoff).toLocaleString()}` : `舊版報告 · 近 ${report.stats.days} 天作答觀察`}</p></div>
+        <div><h2 className="text-lg font-semibold">{report.stats.cycle?.kind === 'baseline' ? '首次學習基準' : report.stats.cycle ? '階段總結' : '報告總覽'}</h2><p className="mt-1 text-xs leading-6 text-text-muted">{report.stats.cycle ? `${report.stats.cycle.kind === 'baseline' ? '截至' : `自 ${new Date(report.stats.from).toLocaleDateString()} 至`} ${new Date(report.stats.cutoff).toLocaleString()}` : `${report.source?'外部 AI 報告':'舊版報告'} · 近 ${report.stats.days} 天作答觀察`}</p>{report.source&&<p className="text-xs text-text-muted break-all">{report.source.provider} · {report.source.model}</p>}</div>
         <time dateTime={report.createdAt} className="text-xs text-text-muted">{new Date(report.createdAt).toLocaleString()}</time>
       </header>
       <AnalysisStatsSummary stats={report.stats} />
@@ -144,7 +145,9 @@ export function PersonalAnalysisReport({ report, busy, onPractice, onReload }: {
           <ExpandableAnalysisText text={finding.explanation} lines={2} footer={finding.evidenceIds.length ? <>
             <AnalysisCitations ids={finding.evidenceIds} evidence={report.evidence} />
             {finding.practiceQuestionIds?.length !== 0 && <button type="button" disabled={busy} className="ml-auto inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-primary/8 px-3 text-sm text-primary-600 hover:bg-primary/12 focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-40 dark:text-primary-700" onClick={() => onPractice(finding.practiceQuestionIds ?? finding.evidenceIds)}>練習本組<ArrowRight size={15} aria-hidden="true" /></button>}
+            <Link className="inline-flex min-h-11 items-center rounded-xl px-3 text-sm text-primary hover:bg-primary/10" to={`/practice/sets?subject=${encodeURIComponent(report.stats.scope.subjectId)}&questions=${encodeURIComponent((finding.practiceQuestionIds?.length?finding.practiceQuestionIds:finding.evidenceIds).slice(0,10).join(','))}&weaknesses=${encodeURIComponent((finding.weaknessIds||[]).join(','))}`}>生成類似題</Link>
           </> : undefined} />
+          {finding.suggestedAction&&<div className="rounded-xl bg-page-bg p-3 text-sm"><span className="font-medium">複習方向</span><RichText text={finding.suggestedAction} className="mt-1"/></div>}
           {!!finding.metricIds.length && <details className="group/metric border-t border-border-subtle pt-1 text-xs text-text-soft">
             <summary className="flex min-h-11 cursor-pointer list-none items-center justify-between gap-2 rounded-xl focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
               查看統計依據<ChevronDown size={14} className="shrink-0 group-open/metric:rotate-180" aria-hidden="true" />

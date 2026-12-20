@@ -8,6 +8,7 @@ import { reportProviderError } from './providerError';
 import { normalizeWeaknessCandidates, weaknessCandidateSchema } from './weaknessCandidates';
 import { buildWeaknessSuggestionPrompt, WEAKNESS_SUGGESTION_PROMPT_VERSION } from './weaknessSuggestionPrompt';
 import { DEFAULT_GEMINI_STUDY_MODEL } from './models';
+import { buildPracticeGenerationPrompt, practiceGenerationSchema, PRACTICE_GENERATION_PROMPT_VERSION } from './practiceGenerationPrompt';
 
 const strings = { type: Type.ARRAY, items: { type: Type.STRING } };
 const candidateFindings: Schema = { type: Type.ARRAY, items: { type: Type.OBJECT, properties: {
@@ -23,13 +24,14 @@ const promptVersions = {
   'analysis-selection': 'analysis-selection-v4',
   'analysis-report': 'analysis-report-v4',
   'analysis-followup': 'analysis-followup-v4',
+  'practice-generation': PRACTICE_GENERATION_PROMPT_VERSION,
 };
 
 
 /** Separate client and model: recognition retains its existing timeout and model policy. */
 export class GeminiAnalysis {
   constructor(private apiKey: string, private model = DEFAULT_GEMINI_STUDY_MODEL,
-    private roles: { selection?: string; followup?: string } = {}) {}
+    private roles: { selection?: string; followup?: string; generation?: string } = {}) {}
   private async json(operation: keyof typeof promptVersions, prompt: string, responseSchema: Schema, imageBytes?: ArrayBuffer, model = this.model) {
     if (!this.apiKey) throw Error('AI unavailable');
     const started = Date.now();
@@ -74,5 +76,10 @@ export class GeminiAnalysis {
     const model = this.roles.followup ?? this.model;
     const answer = await this.json('analysis-followup',buildAnalysisFollowupPrompt(input), { type: Type.OBJECT, properties: { text: { type: Type.STRING }, evidenceIds: strings }, required: ['text', 'evidenceIds'] }, undefined, model);
     return { answer, model };
+  }
+  async generate(input:Parameters<AIService['generatePracticeQuestions']>[0]) {
+    const model=this.roles.generation??this.model;
+    const result=await this.json('practice-generation',buildPracticeGenerationPrompt(input),practiceGenerationSchema,undefined,model);
+    return {questions:result?.questions,model};
   }
 }
