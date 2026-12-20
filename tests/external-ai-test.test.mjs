@@ -35,6 +35,7 @@ test('anonymous isolated test endpoints through the Worker HTTP server', async t
     await t.test('echo safely handles Unicode, escapes, empty keys, duplicates and request limits', async () => {
       const params = new URLSearchParams([['message', '繁體中文 θ + &=<>'], ['tag', 'A'], ['tag', ''], ['empty', ''], ['__proto__', 'literal'], ['', 'empty-name']]);
       const response = await call('/echo?' + params), result = await response.json();
+      assert.equal(result.method, 'GET'); assert.equal(result.body, null);
       assert.equal(result.params.message, '繁體中文 θ + &=<>'); assert.deepEqual(result.params.tag, ['A', '']);
       assert.equal(result.params.empty, ''); assert.equal(result.params.__proto__, 'literal'); assert.equal(result.params[''], 'empty-name');
       checkHeaders(response); assert.equal((await call('/echo?message=' + 'x'.repeat(8200))).status, 400);
@@ -99,6 +100,73 @@ test('anonymous isolated test endpoints through the Worker HTTP server', async t
   } finally { await worker.dispose(); }
 });
 
+test('HTTP methods, JSON bodies, Authorization header and CORS through the Worker', async t => {
+  const worker = new Miniflare({ ...config, bindings: { EXTERNAL_AI_TEST_ENABLED: 'true' } });
+  try {
+    const url = await worker.ready;
+    const call = (path, init) => fetch(new URL(base + path, url), init);
+    const body = { message: '繁體中文 + &=<>', number: 123, nested: { active: true }, array: [1, null] };
+    const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      const response = await call('/echo?tag=A&tag=B&empty=', { method, headers, body: JSON.stringify(body) });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      const result = await response.json();
+      assert.equal(result.ok, true); assert.equal(result.method, method);
+      assert.deepEqual(result.params, { tag: ['A', 'B'], empty: '' }); assert.deepEqual(result.body, body);
+      assert.equal(result.requestId, response.headers.get('x-request-id')); assert.ok(Number.isFinite(Date.parse(result.timestamp)));
+    }
+    for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+      const response = await call('/echo', { method }); assert.equal(response.status, 200);
+      assert.equal((await response.json()).body, null);
+    }
+    const arrayResponse = await call('/echo', { method: 'POST', headers, body: '[1, false, null]' });
+    assert.deepEqual((await arrayResponse.json()).body, [1, false, null]);
+    const invalid = await call('/echo', { method: 'POST', headers, body: '{invalid' });
+    assert.equal(invalid.status, 400); assert.equal((await invalid.json()).error.code, 'INVALID_JSON');
+    const unsupported = await call('/echo', { method: 'PUT', body: 'plain text' }); assert.equal(unsupported.status, 415);
+    const oversized = await call('/echo', { method: 'PATCH', headers, body: JSON.stringify('x'.repeat(65536)) }); assert.equal(oversized.status, 413);
+    const chunked = new ReadableStream({ start(controller) {
+      controller.enqueue(new TextEncoder().encode('"' + 'x'.repeat(32768)));
+      controller.enqueue(new TextEncoder().encode('x'.repeat(32768) + '"'));
+      controller.close();
+    } });
+    const chunkedResponse = await call('/echo', { method: 'POST', headers, body: chunked, duplex: 'half' });
+    assert.equal(chunkedResponse.status, 413);
+    const blocked = await call('/questions', { method: 'DELETE' }); assert.equal(blocked.status, 405);
+    for (const authorization of [undefined, 'Bearer wrong-token', 'Basic redolve-test-token', 'Bearer redolve-test-token other']) {
+      const response = await call('/auth', authorization ? { headers: { Authorization: authorization } } : undefined);
+      assert.equal(response.status, 401); assert.match(response.headers.get('www-authenticate'), /^Bearer/);
+      const raw = await response.text(); assert.equal(JSON.parse(raw).ok, false); assert.ok(!raw.includes('redolve-test-token') && !raw.includes('wrong-token'));
+    }
+    const authorized = await call('/auth', { headers: { Authorization: 'Bearer redolve-test-token' } });
+    assert.equal(authorized.status, 200); assert.equal(authorized.headers.get('cache-control'), 'no-store');
+    const raw = await authorized.text(); assert.equal(JSON.parse(raw).authenticated, true); assert.ok(!raw.includes('redolve-test-token'));
+    assert.equal((await call('/auth', { method: 'POST', headers: { Authorization: 'Bearer redolve-test-token' } })).status, 405);
+    for (const [path, method, header] of [['/echo', 'PATCH', 'content-type'], ['/auth', 'GET', 'authorization']]) {
+      const response = await call(path, { method: 'OPTIONS', headers: { Origin: 'https://test.invalid', 'Access-Control-Request-Method': method, 'Access-Control-Request-Headers': header } });
+      assert.equal(response.status, 204); assert.equal(response.headers.get('access-control-allow-origin'), '*');
+      assert.match(response.headers.get('access-control-allow-methods'), new RegExp(method));
+      assert.ok(response.headers.get('access-control-allow-headers').toLowerCase().includes(header));
+    }
+    const curl = process.platform === 'win32' ? 'curl.exe' : 'curl';
+    for (const method of ['GET', 'POST', 'PUT', 'PATCH', 'DELETE']) {
+      const args = ['-sS', '--max-time', '10', '-X', method];
+      if (method !== 'GET') args.push('-H', 'Content-Type: application/json', '--data-binary', '{"message":"hello","number":123}');
+      const { stdout } = await runCurl(curl, [...args, new URL(base + '/echo?message=hello', url).href]);
+      const result = JSON.parse(stdout); assert.equal(result.ok, true); assert.equal(result.method, method);
+      assert.deepEqual(result.body, method === 'GET' ? null : { message: 'hello', number: 123 });
+      t.diagnostic(`curl ${method} /echo -> OK`);
+    }
+    const authUrl = new URL(base + '/auth', url).href;
+    for (const [header, status] of [[[], '401'], [['-H', 'Authorization: Bearer wrong-token'], '401'], [['-H', 'Authorization: Bearer redolve-test-token'], '200']]) {
+      const { stdout } = await runCurl(curl, ['-sS', '--max-time', '10', '-o', process.platform === 'win32' ? 'NUL' : '/dev/null', '-w', '%{http_code}', ...header, authUrl]);
+      assert.equal(stdout, status);
+      t.diagnostic(`curl GET /auth -> ${stdout}`);
+    }
+  } finally { await worker.dispose(); }
+});
+
 test('flag disables every route; limiter rejects safely', async () => {
   const { outputFiles } = await build({ entryPoints: ['worker/routes/externalAiTest.ts'], bundle: true, format: 'esm', platform: 'node', write: false, logLevel: 'silent' });
   const { externalAiTest } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'));
@@ -110,6 +178,16 @@ test('flag disables every route; limiter rejects safely', async () => {
     assert.equal(response.headers.get('x-robots-tag'), 'noindex, nofollow');
   }
   assert.equal(calls, 0);
+  for (const [endpoint, init] of [['/echo', { method: 'POST', body: '{}' }], ['/auth', { headers: { Authorization: 'Bearer redolve-test-token' } }]]) {
+    const response = await externalAiTest(new Request('https://test.invalid' + base + endpoint, init), { EXTERNAL_AI_TEST_ENABLED: 'false', EXTERNAL_AI_TEST_LIMITER: limiter });
+    assert.equal(response.status, 404);
+  }
+  assert.equal(calls, 0);
   const response = await externalAiTest(new Request('https://test.invalid' + base + '/health'), { EXTERNAL_AI_TEST_ENABLED: 'true', EXTERNAL_AI_TEST_LIMITER: limiter });
   assert.equal(response.status, 429); assert.equal(response.headers.get('retry-after'), '60'); assert.equal(calls, 1);
+  for (const [endpoint, init] of [['/echo', { method: 'PATCH', body: '{}' }], ['/auth', { headers: { Authorization: 'Bearer redolve-test-token' } }]]) {
+    const limited = await externalAiTest(new Request('https://test.invalid' + base + endpoint, init), { EXTERNAL_AI_TEST_ENABLED: 'true', EXTERNAL_AI_TEST_LIMITER: limiter });
+    assert.equal(limited.status, 429);
+  }
+  assert.equal(calls, 3);
 });
