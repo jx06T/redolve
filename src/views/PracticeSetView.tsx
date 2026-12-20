@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useStore } from '../store/useStore';
-import { sharingApi } from '../services/sharingApi';
+import { requestPracticeSet as api } from '../services/practiceSetService';
 import { API_BASE } from '../services/api';
 import { RichText } from '../components/RichText';
 import { DrawCanvas } from '../components/DrawCanvas';
 import { FloatingPenToolbar } from '../components/FloatingPenToolbar';
 import { PracticeImage } from '../components/PracticeQuestionCard';
+import { PracticeSetHistory } from '../components/PracticeSetHistory';
+import { PracticeSetRunResult } from '../components/PracticeSetRunResult';
 import { displayAnswer, type LearningAnswer } from '../types/learning';
 import type { DrawData, TaxonomyNode } from '../types';
 import type { PracticeSet, PracticeSetSummary, SetEntry, SetRun } from '../types/practiceSet';
@@ -15,8 +17,6 @@ import { gradePractice } from '../types/practice';
 const button='min-h-11 rounded-xl border border-border-subtle bg-surface px-4 py-2 text-sm disabled:opacity-40';
 const primary=button+' border-primary/30 bg-primary/10 text-primary';
 const field='mt-1 block w-full rounded-xl border border-border-subtle bg-surface px-3 py-2 text-sm';
-const path='/study-sets/practice-sets';
-const api=<T,>(suffix='',method='GET',body?:unknown)=>sharingApi<T>(path+suffix,method,body);
 type Draft={answer:LearningAnswer;ink?:DrawData;revisits:number;changes:number;durationMs:number;usedOriginalImage:boolean;selfResult?:'correct'|'incorrect'};
 const blank=():Draft=>({answer:null,revisits:0,changes:0,durationMs:0,usedOriginalImage:false});
 const selection=(entry:SetEntry)=>['single_choice','multiple_choice'].includes(entry.content.questionType);
@@ -66,7 +66,9 @@ function SetPractice({set,run,onExit}: {set:PracticeSet;run:SetRun;onExit:()=>vo
       const result=await api<SetRun>(`/${set.id}/runs/${run.id}/complete`,'POST');setDone(result);
     }catch(e){setError((e as Error).message);}finally{lock.current=false;setBusy(false);}
   };
-  if(done)return <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5"><h2 className="text-lg font-semibold">練習完成</h2><div className="grid grid-cols-3 gap-2 text-center text-sm">{[['答對',done.summary?.correct],['答錯',done.summary?.incorrect],['略過',done.summary?.skipped]].map(([label,count])=><div key={label} className="rounded-xl bg-page-bg p-3"><p className="text-text-muted">{label}</p><strong className="text-2xl tabular-nums">{count}</strong></div>)}</div>{done.responses?.map((r,i)=><div key={r.id} className="flex gap-3 border-b border-border-subtle py-2 text-sm"><span>第 {i+1} 題</span><span className={r.result==='correct'?'text-status-resolved':r.result==='incorrect'?'text-status-eraser':'text-text-muted'}>{r.result==='correct'?'答對':r.result==='incorrect'?'答錯':'略過'}</span><span className="ml-auto text-text-muted">{Math.round(r.durationMs/1000)} 秒</span></div>)}<button className={primary} onClick={onExit}>返回題組</button></section>;
+  if(done)return <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5">
+    <h2 className="text-lg font-semibold">練習完成</h2><PracticeSetRunResult set={set} run={done} /><button className={primary} onClick={onExit}>返回題組</button>
+  </section>;
   if(!entry)return <p>題組目前沒有可用題目。</p>;
   let autoResult:string|undefined;if(review&&automatic(entry)&&draft.answer){try{autoResult=gradePractice(entry.content,draft.answer).result;}catch{}}
   return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={onExit}>離開練習</button></div>
@@ -84,6 +86,7 @@ export function PracticeSetView(){
   const generationId=useRef<string|null>(null),locked=useRef(false);
   const [weaknessIds,setWeaknessIds]=useState(params.get('weaknesses')||'');
   const [topic,setTopic]=useState('');
+  const [history,setHistory]=useState<PracticeSetSummary|null>(null);
   const units=flattenTopics(tree.find(node=>node.id===subject)?.children||[]);
   const changeSubject=(next:string)=>{setSubject(next);setTopic('');setQuestionIds('');setWeaknessIds('');generationId.current=null;};
   const load=async(next?:string)=>{const page=await api<{items:PracticeSetSummary[];nextCursor:string|null}>(`?limit=30${next?'&cursor='+encodeURIComponent(next):''}`);setItems(old=>next?[...old,...page.items]:page.items);setCursor(page.nextCursor);};
@@ -92,13 +95,13 @@ export function PracticeSetView(){
   const start=async(id:string)=>{const set=await api<PracticeSet>(`/${id}`);if(!set.questions.length)throw Error('題組沒有可用題目');const run=await api<SetRun>(`/${id}/runs`,'POST',{id:crypto.randomUUID()});setActive({set,run});};
   const generate=()=>void run(async()=>{const set=await api<PracticeSet>('/generate','POST',{id:generationId.current??(generationId.current=crypto.randomUUID()),subjectId:subject,topicId:topic||undefined,title:title.trim()||`${tree.find(t=>t.id===subject)?.label||'科目'} AI 練習`,count,difficulty,instructions,questionIds:questionIds.split(',').map(s=>s.trim()).filter(Boolean).slice(0,10),weaknessIds:weaknessIds.split(',').map(s=>s.trim()).filter(Boolean).slice(0,12),settings:{timeLimitMinutes:minutes?Number(minutes):null,hideTags:true,hideAnswers:true,hideHints:true}});await load();await start(set.id);generationId.current=null;});
   if(!uid)return <p className="p-5">請先登入以使用練習題組。</p>;
-  return <div className="mx-auto max-w-5xl space-y-5 pb-8 text-text-main"><header className="flex flex-wrap items-center gap-3"><h1 className="mr-auto text-xl font-semibold">練習題組</h1>{!active&&<Link className={button} to="/practice">原題練習</Link>}</header>
-    {active?<SetPractice key={active.run.id} {...active} onExit={()=>{setActive(null);void load().catch(e=>setError(e.message));}}/>:<>
+  return <div className="mx-auto max-w-5xl space-y-5 pb-8 text-text-main"><header className="flex flex-wrap items-center gap-3"><h1 className="mr-auto text-xl font-semibold">練習題組</h1>{!active&&!history&&<Link className={button} to="/practice">原題練習</Link>}</header>
+    {active?<SetPractice key={active.run.id} {...active} onExit={()=>{setActive(null);void load().catch(e=>setError(e.message));}}/>:history?<PracticeSetHistory key={history.id} set={history} onBack={()=>setHistory(null)}/>:<>
       <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5"><h2 className="font-semibold">AI 生成練習</h2><fieldset disabled={busy} className="space-y-4" onChange={()=>{generationId.current=null;}}><div className="grid grid-cols-2 sm:grid-cols-4 gap-3"><label className="text-sm">科目<select className={field} value={subject} onChange={e=>changeSubject(e.target.value)}><option value="">選擇科目</option>{tree.map(n=><option key={n.id} value={n.id}>{n.label}</option>)}</select></label><label className="text-sm">題數<select className={field} value={count} onChange={e=>setCount(Number(e.target.value))}>{[3,5,10].map(n=><option key={n}>{n}</option>)}</select></label><label className="text-sm">難度<select className={field} value={difficulty} onChange={e=>setDifficulty(e.target.value as typeof difficulty)}><option value="easy">基礎</option><option value="medium">一般</option><option value="hard">進階</option></select></label><label className="text-sm">時間（分鐘）<input className={field} type="number" min={1} max={600} value={minutes} onChange={e=>setMinutes(e.target.value)} placeholder="不限"/></label></div>
       {!!units.length&&<label className="block text-sm">單元<select className={field} value={topic} onChange={e=>setTopic(e.target.value)}><option value="">全科混合</option>{units.map(node=><option key={node.id} value={node.id}>{node.label}</option>)}</select></label>}
       <label className="text-sm block">題組名稱<input className={field} value={title} onChange={e=>setTitle(e.target.value)} maxLength={160} placeholder="例如：今日數學混合練習"/></label><label className="text-sm block">出題方向（選填）<textarea className={field} rows={3} value={instructions} onChange={e=>setInstructions(e.target.value)} maxLength={2000} placeholder="例如：結合指對數和不等式，著重參數條件"/></label>{questionIds&&<p className="text-sm text-text-muted">已帶入 {questionIds.split(',').length} 道參考原題　<button className="underline" onClick={()=>setQuestionIds('')}>清除</button></p>}
       {weaknessIds&&<p className="text-sm text-text-muted">已帶入 {weaknessIds.split(',').length} 個弱點　<button className="underline" onClick={()=>{setWeaknessIds('');generationId.current=null;}}>清除</button></p>}
       <button className={primary} disabled={busy||!subject||!!minutes&&(Number(minutes)<1||Number(minutes)>600)} onClick={generate}>{busy?'處理中…':'生成題組'}</button></fieldset></section>
-      <section className="space-y-3"><h2 className="font-semibold">我的題組</h2>{items.length===0&&!busy&&<p className="text-sm text-text-muted">尚未建立練習題組。</p>}{items.map(set=><div key={set.id} className="flex items-center gap-3 rounded-2xl border border-border-subtle bg-surface p-4"><div className="min-w-0 flex-1"><h3 className="font-medium truncate">{set.title}</h3><p className="text-xs text-text-muted mt-1">{tree.find(t=>t.id===set.subjectId)?.label||set.subjectId} · {set.questionCount} 題{set.settings.timeLimitMinutes?` · ${set.settings.timeLimitMinutes} 分鐘`:''}</p>{set.lastCompletedAt&&<p className="text-xs text-text-muted">最近完成 {new Date(set.lastCompletedAt).toLocaleDateString()}</p>}</div><button className={button} disabled={busy} onClick={()=>void run(()=>start(set.id))}>開始練習</button></div>)}{cursor&&<button className={button} disabled={busy} onClick={()=>void run(()=>load(cursor))}>載入更多</button>}</section>
+      <section className="space-y-3"><h2 className="font-semibold">我的題組</h2>{items.length===0&&!busy&&<p className="text-sm text-text-muted">尚未建立練習題組。</p>}{items.map(set=><div key={set.id} className="flex flex-wrap items-center gap-3 rounded-2xl border border-border-subtle bg-surface p-4"><div className="min-w-0 flex-1 basis-40"><h3 className="font-medium truncate">{set.title}</h3><p className="text-xs text-text-muted mt-1">{tree.find(t=>t.id===set.subjectId)?.label||set.subjectId} · {set.questionCount} 題{set.settings.timeLimitMinutes?` · ${set.settings.timeLimitMinutes} 分鐘`:''}</p>{set.lastCompletedAt&&<p className="text-xs text-text-muted">最近完成 {new Date(set.lastCompletedAt).toLocaleDateString()}</p>}</div><div className="ml-auto flex shrink-0 gap-2"><button className={button} disabled={busy} onClick={()=>setHistory(set)}>歷次紀錄</button><button className={primary} disabled={busy} onClick={()=>void run(()=>start(set.id))}>開始練習</button></div></div>)}{cursor&&<button className={button} disabled={busy} onClick={()=>void run(()=>load(cursor))}>載入更多</button>}</section>
     </>}{error&&<p role="alert" className="text-status-eraser text-sm">{error}</p>}</div>;
 }

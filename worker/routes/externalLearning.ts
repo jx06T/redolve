@@ -11,7 +11,7 @@ import { weaknessTrends } from '../services/weaknessTrends';
 import { createWeakness, listWeaknesses } from '../services/weaknesses';
 import { authorizedImage } from '../services/authorizedImage';
 import { correctionImage } from '../services/externalCorrectionImage';
-import { completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getTextQuestion, listPracticeSets, listTextQuestions, practiceRun, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
+import { completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getTextQuestion, listPracticeSetRuns, listPracticeSets, listTextQuestions, practiceRun, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
 import { importReport, listReports, readExternalReport } from '../services/externalReports';
 import { AIProviderError } from '../services/ai/providerError';
 import { externalOpenApi } from '../services/externalOpenApi';
@@ -156,10 +156,7 @@ function attachSetRoutes(router:Hono<Env>,external:boolean) {
   router.post('/practice-sets/generate',async c=>c.json(present(await generatePracticeSet(c.env,uid(c),await body(c),author(c))),201));
   router.get('/practice-sets/:id',async c=>c.json(present(await getPracticeSet(c.env.DB,uid(c),c.req.param('id')))));
   router.patch('/practice-sets/:id',async c=>c.json(present(await updatePracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c)))));
-  router.get('/practice-sets/:id/runs',async c=>{
-    await getPracticeSet(c.env.DB,uid(c),c.req.param('id'));
-    return c.json({items:(await c.env.DB.prepare('SELECT id,started_at startedAt,completed_at completedAt FROM practice_set_runs WHERE set_id=? AND user_id=? ORDER BY started_at DESC,id DESC LIMIT 100').bind(c.req.param('id'),uid(c)).all()).results});
-  });
+  router.get('/practice-sets/:id/runs',async c=>c.json(await listPracticeSetRuns(c.env.DB,uid(c),c.req.param('id'),c.req.query())));
   router.post('/practice-sets/:id/runs',async c=>c.json(await startPracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c),author(c)),201));
   router.get('/practice-sets/:id/runs/:runId',async c=>c.json(await practiceRun(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'))));
   router.post('/practice-sets/:id/runs/:runId/complete',async c=>c.json(await completePracticeSet(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'))));

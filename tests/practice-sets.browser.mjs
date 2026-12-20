@@ -5,7 +5,7 @@ const browser=await chromium.launch({headless:true,channel:'msedge'});
 try {
   const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:'block'});
   const submissions=[],keyRequests=[],errors=[];
-  let list=[],set,run;
+  let list=[],set,run,completed;
   const question={id:'entry1',questionId:'text:q1',revisionId:null,origin:'ai',weaknessIds:[],tags:['代數'],explanation:'計算結果為五。',imageUrl:null,
     content:{ocrText:'計算 2+3',questionType:'single_choice',options:[{id:'A',label:'A',text:'5'},{id:'B',label:'B',text:'6'}],correctAnswer:{kind:'choice',optionIds:['A']}}};
   await context.route(url=>['fonts.googleapis.com','fonts.gstatic.com'].includes(url.hostname),route=>route.abort());
@@ -23,8 +23,10 @@ try {
       list=[{...set,questionCount:2,lastCompletedAt:null}];result=set;
     }else if(path.endsWith('/practice-sets'))result={items:list,nextCursor:null};
     else if(path.endsWith('/runs')&&method==='POST'){run={id:route.request().postDataJSON().id,setId:set.id,startedAt:new Date().toISOString(),completedAt:null};result=run;}
+    else if(path.endsWith('/runs')&&method==='GET')result={items:completed?[completed,{id:'unfinished',setId:set.id,startedAt:'2026-11-04T12:00:00.000Z',completedAt:null,summary:{correct:0,incorrect:0,skipped:0,durationMs:0}}]:[],nextCursor:null};
     else if(path.endsWith('/attempts')&&method==='POST'){submissions.push(route.request().postDataJSON());result=run;}
-    else if(path.endsWith('/complete'))result={...run,completedAt:new Date().toISOString(),summary:{correct:2,incorrect:0,skipped:0,durationMs:2000},responses:submissions.map(s=>({...s,result:'correct'}))};
+    else if(path.endsWith('/complete')){completed={...run,completedAt:new Date().toISOString(),summary:{correct:2,incorrect:0,skipped:0,durationMs:2000},responses:submissions.map(s=>({...s,result:'correct',gradingMethod:s.selfResult?'self':'automatic'}))};result=completed;}
+    else if(completed&&path.endsWith(`/runs/${completed.id}`))result=completed;
     else if(set&&path.endsWith(`/practice-sets/${set.id}`))result=set;
     await route.fulfill({json:result});
   });
@@ -50,6 +52,16 @@ try {
   assert.equal(submissions.length,2);assert.deepEqual(submissions[0].answer,{kind:'choice',optionIds:['A']});assert.equal(submissions[1].selfResult,'correct');
   assert.equal(submissions[0].revisits,1);assert.ok(submissions.every(s=>s.durationMs>=0));
   await page.getByRole('button',{name:'返回題組'}).click();await page.getByRole('heading',{name:'測試生成題組'}).waitFor();
+  await page.getByRole('button',{name:'歷次紀錄'}).click();
+  await page.getByRole('heading',{name:'歷次作答紀錄'}).waitFor();
+  await page.getByText('未完成',{exact:true}).waitFor();
+  await page.getByRole('button',{name:/已完成.*查看結果/}).click();
+  await page.getByText('答對率 100%',{exact:true}).waitFor();
+  await page.getByText('第 1 題',{exact:true}).click();
+  await page.locator('details[open]').getByText('當時正解',{exact:false}).waitFor();
+  await page.getByRole('button',{name:'返回紀錄'}).click();
+  await page.getByText('未完成',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'返回題組'}).click();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   await page.goto('http://127.0.0.1:4183/settings#profile',{waitUntil:'networkidle'});
   await page.getByRole('heading',{name:'API Key 管理'}).waitFor();

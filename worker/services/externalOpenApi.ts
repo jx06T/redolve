@@ -52,7 +52,7 @@ export const externalOpenApi={openapi:'3.1.0',info:{title:'Redolve External Lear
     '/practice-sets/generate':{post:write('Generate independent similar questions using Redolve AI','GenerationInput',[],'201',ref('PracticeSet'))},
     '/practice-sets/smart-select':{post:write('Create a practice set using existing smart original-question selection','SmartSetInput',[],'201',ref('PracticeSet'))},
     '/practice-sets/{id}':{get:read('Read practice set with pinned question revisions',ref('PracticeSet'),[id]),patch:write('Update title and, before first run, settings','SetPatch',[id],'200',ref('PracticeSet'))},
-    '/practice-sets/{id}/runs':{get:read('List practice runs',{type:'object'},[id]),post:write('Start a durable practice run','OperationId',[id],'201',ref('Run'))},
+    '/practice-sets/{id}/runs':{get:read('List practice runs and result summaries, newest first',paginated('Run'),[id,query('limit',{type:'integer',minimum:1,maximum:100,default:100}),query('cursor',string,'Previous nextCursor')]),post:write('Start a durable practice run','OperationId',[id],'201',ref('Run'))},
     '/practice-sets/{id}/runs/{runId}':{get:read('Read submitted answers and summary',ref('Run'),[id,runId])},
     '/practice-sets/{id}/runs/{runId}/complete':{post:{summary:'Complete a run after all entries are answered or skipped',parameters:[id,runId],responses:{'200':response(ref('Run')),'403':errorResponse,'409':errorResponse}}},
     '/practice-sets/{id}/attempts':{post:write('Submit one final answer or skip, with timing/navigation telemetry','SetResponseInput',[id],'200',ref('Run'))},

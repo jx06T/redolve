@@ -80,6 +80,22 @@ export async function listPracticeSets(db:D1Database,uid:string,query:Record<str
 async function setRow(db:D1Database,uid:string,id:string) {
   const row=await db.prepare('SELECT * FROM practice_sets WHERE id=? AND user_id=?').bind(id,uid).first<SetRow>();if(!row) missing('找不到練習題組');return row;
 }
+export async function listPracticeSetRuns(db:D1Database,uid:string,setId:string,query:Record<string,string>) {
+  await setRow(db,uid,setId);
+  const {limit,cursor}=page({...query,limit:query.limit??'100'},100), before=timeCursor(cursor);
+  const rows=(await db.prepare(`WITH recent AS (
+    SELECT id,set_id,started_at,completed_at FROM practice_set_runs
+    WHERE user_id=? AND set_id=? AND (started_at,id)<(?,?) ORDER BY started_at DESC,id DESC LIMIT ?
+  ) SELECT recent.id,recent.set_id setId,recent.started_at startedAt,recent.completed_at completedAt,
+    SUM(CASE WHEN p.result='correct' THEN 1 ELSE 0 END) correct,
+    SUM(CASE WHEN p.result='incorrect' THEN 1 ELSE 0 END) incorrect,
+    SUM(CASE WHEN p.result='skipped' THEN 1 ELSE 0 END) skipped,COALESCE(SUM(p.duration_ms),0) durationMs
+    FROM recent LEFT JOIN practice_set_responses p ON p.run_id=recent.id
+    GROUP BY recent.id ORDER BY recent.started_at DESC,recent.id DESC`).bind(uid,setId,...before,limit+1)
+    .all<{id:string;setId:string;startedAt:string;completedAt:string|null;correct:number;incorrect:number;skipped:number;durationMs:number}>()).results;
+  const result=paged(rows,limit,row=>timeKey(row.startedAt,row.id));
+  return {...result,items:result.items.map(({correct,incorrect,skipped,durationMs,...row})=>({...row,summary:{correct,incorrect,skipped,durationMs}}))};
+}
 const entriesSql=`SELECT e.*,COALESCE(r.content_json,t.content_json) content_json,q.item_id,q.saved_ref_id,t.origin,t.explanation,COALESCE(t.tags_json,i.keywords,NULLIF(sr.personal_tags,'[]'),ss.source_tags,'[]') tags_json FROM practice_set_questions e
   JOIN practice_sets s ON s.id=e.set_id LEFT JOIN learning_questions q ON q.id=e.learning_question_id AND q.user_id=s.user_id
   LEFT JOIN learning_question_revisions r ON r.id=e.revision_id AND r.learning_question_id=q.id

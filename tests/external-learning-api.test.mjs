@@ -88,6 +88,12 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
       await json(v+'/practice-sets/mixed-set/attempts',writer,'POST',attempt);await json(v+'/practice-sets/mixed-set/attempts',writer,'POST',attempt);
     }
     const completed=await json(v+'/practice-sets/mixed-set/runs/run-1/complete',writer,'POST');assert.equal(completed.summary.correct,2);
+    await json(v+'/practice-sets/mixed-set/runs',writer,'POST',{id:'run-2'},201);
+    const runPage=await json(v+'/practice-sets/mixed-set/runs?limit=1',reader);
+    assert.equal(runPage.items.length,1);assert.equal(runPage.items[0].id,'run-2');assert.equal(runPage.items[0].completedAt,null);assert.equal(runPage.items[0].summary.correct,0);assert.ok(runPage.nextCursor);
+    const oldRuns=await json(v+'/practice-sets/mixed-set/runs?limit=1&cursor='+encodeURIComponent(runPage.nextCursor),reader);
+    assert.equal(oldRuns.items[0].id,'run-1');assert.equal(oldRuns.items[0].summary.correct,2);assert.equal(oldRuns.items[0].summary.durationMs,3000);assert.equal(oldRuns.nextCursor,null);
+    await json(v+'/practice-sets/mixed-set/runs',other,'GET',undefined,404);
     const attempts=await json(v+'/attempts',reader);assert.equal(attempts.items.length,1);assert.equal((await json(v+'/subjects/math/stats',reader)).questions,3);
     const reportInput={id:'external-report',subjectId:'math',provider:'ChatGPT',model:'external-model',days:30,overview:'學習摘要',questionIds:[updated.id],questionVersions:[{questionId:updated.id,revisionId:updated.revisionId}],findings:[{kind:'error_pattern',title:'符號錯誤',explanation:'可檢查符號',evidenceIds:[updated.id],metricIds:['subject'],suggestedAction:'重作'}]};
     await json(v+'/analysis/reports',writer,'POST',{...reportInput,id:'bad-version-report',questionVersions:[{questionId:updated.id,revisionId:'stale'}]},409);

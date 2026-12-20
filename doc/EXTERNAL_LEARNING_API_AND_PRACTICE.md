@@ -48,7 +48,7 @@ Redolve 保存個人錯題、訂正、作答歷史、學習證據與練習題組
 | GET | `/analysis/reports`、`/analysis/reports/{id}` | 歷次原生及外部報告、引用、統計快照 |
 | GET | `/text-questions`、`/text-questions/{id}` | 生成題／外部練習庫與參考原題 |
 | GET | `/practice-sets`、`/practice-sets/{id}` | 題組及固定順序、題目版本、時限設定 |
-| GET | `/practice-sets/{id}/runs`、`/practice-sets/{id}/runs/{runId}` | 已開始的練習、作答及完成結果 |
+| GET | `/practice-sets/{id}/runs`、`/practice-sets/{id}/runs/{runId}` | 歷次練習摘要與逐題作答；輪次清單依時間排序，支援分頁（預設及上限 100） |
 | GET | `/study-plans` | 既有讀書進度計畫 |
 
 列表回傳 `{ items, nextCursor, hasMore }`，預設 20 筆、最多 50 筆。原題依來源及 ID 逐頁存取；作答、報告與練習題組依時間排序。匯出可逐頁取得，`nextCursor` 原樣傳入下一次請求；期間內若有新修改，跨頁資料可能變動。需要固定引用時使用 `revisionId`、`sourceVersion` 及歷次報告的快照。統計期間維持 7／15／30／60／90 天。
@@ -103,7 +103,7 @@ Redolve 保存個人錯題、訂正、作答歷史、學習證據與練習題組
 
 對單選及複選題沿用現有正解集合比對。填空與計算等題型由本人看答案後自評。時間、回頭作答次數、答案修改次數及是否略過由練習頁記錄；時限為提供作答與核對節奏的設定，非遠端防作弊機制。略過記於題組結算，不計入原題重作。原圖可查看，歷史筆跡不顯示於作答草稿。網站的作答草稿在此次頁面內保存切題狀態，離開清除未提交草稿。
 
-入口為既有原題練習頁的「練習題組 / AI 出題」，獨立路徑 `/practice/sets`。報告發現可進入「生成類似題」，帶入相關原題及弱點 ID。出題提示詞集中於 `worker/services/ai/practiceGenerationPrompt.ts`，模型與提示詞分離，預設延用學習分析模型；可另設 `GEMINI_PRACTICE_GENERATION_MODEL`。模型輸出須通過題型、選項、正解、數量、重複題文、引用及弱點 ID 檢查後才保存題組。模型的數學正確性仍需實際試題品質評估。
+入口為既有原題練習頁的「練習題組 / AI 出題」，獨立路徑 `/practice/sets`。每個題組提供「歷次紀錄」，可查看過往完成或未完成的輪次、答對／答錯／略過、耗時及逐題答案。報告發現可進入「生成類似題」，帶入相關原題及弱點 ID。出題提示詞集中於 `worker/services/ai/practiceGenerationPrompt.ts`，模型與提示詞分離，預設延用學習分析模型；可另設 `GEMINI_PRACTICE_GENERATION_MODEL`。模型輸出須通過題型、選項、正解、數量、重複題文、引用及弱點 ID 檢查後才保存題組。模型的數學正確性仍需實際試題品質評估。
 
 ## 6. 報告與弱點驗證
 
