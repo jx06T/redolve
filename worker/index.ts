@@ -22,6 +22,7 @@ import { learningRouter } from './routes/learning';
 import { practiceRouter } from './routes/practice';
 import { analysisRouter } from './routes/analysis';
 import { cleanupAnalysis } from './services/personalAnalysis';
+import { externalAiTest, EXTERNAL_AI_TEST_PATH } from './routes/externalAiTest';
 
 const app = new Hono<{ Bindings: Bindings; Variables: Variables }>();
 
@@ -110,5 +111,9 @@ export default {
   scheduled: async (_event, env) => {
     if (env.ANALYSIS_ENABLED === 'true') for (let batch = 0; batch < 10; batch++) if (await cleanupAnalysis(env.DB) < 100) break;
   },
-  fetch: (request: Request, env: Bindings, ctx: ExecutionContext) => app.fetch(request, env, ctx),
+  fetch: (request: Request, env: Bindings, ctx: ExecutionContext) => {
+    const path = new URL(request.url).pathname;
+    if (path === EXTERNAL_AI_TEST_PATH || path.startsWith(EXTERNAL_AI_TEST_PATH + '/')) return externalAiTest(request, env);
+    return app.fetch(request, env, ctx);
+  },
 } satisfies ExportedHandler<Bindings>;

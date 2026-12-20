@@ -6,6 +6,8 @@ export interface Bindings {
   KV: KVNamespace;
   GUEST_AI_LIMITER: RateLimit;
   UPLOAD_LIMITER: RateLimit;
+  EXTERNAL_AI_TEST_LIMITER?: RateLimit;
+  EXTERNAL_AI_TEST_ENABLED?: string;
   ASSETS?: Fetcher;
   GEMINI_API_KEY?: string;
   GEMINI_ANALYSIS_MODEL?: string;

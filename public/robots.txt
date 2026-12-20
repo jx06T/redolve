@@ -2,6 +2,8 @@
 User-agent: *
 Allow: /
 Disallow: /api/
+Allow: /api/v1/test$
+Allow: /api/v1/test/
 Disallow: /settings
 Disallow: /search
 Disallow: /study
