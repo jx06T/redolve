@@ -1,6 +1,6 @@
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useEffect, useState, useMemo, useRef } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { Loader2, AlertTriangle, BookOpen, Download, FileText, PenLine } from 'lucide-react';
+import { Loader2, AlertTriangle, ArrowRight, BookOpen, Download, FileText, PenLine } from 'lucide-react';
 import { fetchSharedProblem, getSharedImageUrl } from '../services/api';
 import { useSEO } from '../hooks/useSEO';
 import { DrawCanvas } from '../components/DrawCanvas';
@@ -10,7 +10,7 @@ import type { SharedProblemData } from '../services/api';
 import { exportProblemAsImage } from '../utils/exportImage';
 import { DrawData } from '../types';
 
-import { DEFAULT_CALC_SPACE_HEIGHT } from '../config/constants';
+import { DEFAULT_BASE_WIDTH, DEFAULT_CALC_SPACE_HEIGHT } from '../config/constants';
 
 export const ShareView: React.FC = () => {
   const { token } = useParams<{ token: string }>();
@@ -26,6 +26,9 @@ export const ShareView: React.FC = () => {
   const [loading, setLoading] = useState<boolean>(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [isExporting, setIsExporting] = useState<boolean>(false);
+  const workspaceRef = useRef<HTMLDivElement>(null);
+  const [workspaceWidth, setWorkspaceWidth] = useState(0);
+  const [imageSize, setImageSize] = useState<{ url: string; ratio: number } | null>(null);
 
   useEffect(() => {
     const abort=new AbortController();setData(null);setLoading(true);setErrorMsg(null);
@@ -37,28 +40,42 @@ export const ShareView: React.FC = () => {
     return()=>{abort.abort();window.removeEventListener('focus',load);};
   },[token,account]);
 
-  // Compute calculation workspace height from draw_data (matching ProblemCard baseline)
-  const calcSpaceHeight = useMemo(() => {
-    if (!data?.item?.draw_data) return DEFAULT_CALC_SPACE_HEIGHT;
+  const drawData = useMemo<DrawData | null>(() => {
+    if (!data?.item?.draw_data) return null;
     try {
-      const parsed: DrawData =
-        typeof data.item.draw_data === 'string'
-          ? JSON.parse(data.item.draw_data)
-          : data.item.draw_data;
-      if (typeof parsed.calcSpaceHeight === 'number') {
-        return parsed.calcSpaceHeight;
-      }
-      if (parsed.expansions && parsed.expansions.length > 0) {
-        const lastExp = parsed.expansions[parsed.expansions.length - 1];
-        if (lastExp && typeof lastExp.addedHeight === 'number') {
-          return Math.max(80, lastExp.addedHeight);
-        }
-      }
+      return typeof data.item.draw_data === 'string'
+        ? JSON.parse(data.item.draw_data) as DrawData
+        : data.item.draw_data;
     } catch {
-      // safe fallback
+      return null;
     }
-    return DEFAULT_CALC_SPACE_HEIGHT;
-  }, [data]);
+  }, [data?.item.draw_data]);
+
+  const calcSpaceHeight = typeof drawData?.calcSpaceHeight === 'number'
+    ? Math.max(0, drawData.calcSpaceHeight)
+    : typeof drawData?.expansions?.at(-1)?.addedHeight === 'number'
+      ? Math.max(0, drawData.expansions.at(-1)!.addedHeight)
+      : DEFAULT_CALC_SPACE_HEIGHT;
+  const baseWidth = drawData?.baseWidth && drawData.baseWidth > 0 ? drawData.baseWidth : DEFAULT_BASE_WIDTH;
+  const lastInkY = useMemo(() => {
+    let furthest = 0;
+    for (const stroke of drawData?.strokes ?? []) {
+      for (const [, y] of stroke.points ?? []) {
+        if (Number.isFinite(y)) furthest = Math.max(furthest, y);
+      }
+    }
+    return furthest;
+  }, [drawData]);
+
+  useEffect(() => {
+    if (loading || !data || !workspaceRef.current) return;
+    const workspace = workspaceRef.current;
+    const updateWidth = () => setWorkspaceWidth(workspace.clientWidth);
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(workspace);
+    return () => observer.disconnect();
+  }, [loading, data]);
 
   const keywordsArray = useMemo(() => {
     if (!data?.item?.keywords) return [];
@@ -116,6 +133,13 @@ export const ShareView: React.FC = () => {
   const { item, share, origin } = data;
   const isInkAllowed = Boolean(share?.allow_ink);
   const imageUrl = getSharedImageUrl(token!);
+  const scale = workspaceWidth / baseWidth;
+  const renderedImageHeight = imageSize?.url === imageUrl ? workspaceWidth * imageSize.ratio : 0;
+  const inkBelowImage = renderedImageHeight > 0 && lastInkY * scale > renderedImageHeight;
+  // A public, read-only share only needs space through its last handwritten mark.
+  const renderedCalcSpaceHeight = inkBelowImage
+    ? Math.min(Math.round(calcSpaceHeight * scale), Math.ceil(lastInkY * scale - renderedImageHeight + Math.max(24, 32 * scale)))
+    : 0;
 
   return (
     <div className="h-full overflow-y-auto bg-page-bg py-8 px-4">
@@ -174,19 +198,23 @@ export const ShareView: React.FC = () => {
           )}
 
           {/* Unified Exam Image & Scratchpad Canvas Workspace */}
-          <div className="relative rounded-2xl overflow-hidden bg-neutral-50 border border-border-subtle flex flex-col">
+          <div ref={workspaceRef} className="relative rounded-2xl overflow-hidden bg-neutral-50 border border-border-subtle flex flex-col">
             <div className="w-full relative select-none">
               <img
                 src={imageUrl}
                 alt="分享題目圖片"
                 className="exam-paper-image w-full h-auto object-contain block select-none pointer-events-none"
+                onLoad={(event) => {
+                  const image = event.currentTarget;
+                  setImageSize({ url: imageUrl, ratio: image.naturalHeight / image.naturalWidth });
+                }}
               />
             </div>
 
             {/* Extended Calculation Workspace Area */}
-            {isInkAllowed && (
+            {isInkAllowed && renderedCalcSpaceHeight > 0 && (
               <div
-                style={{ height: `${calcSpaceHeight}px` }}
+                style={{ height: `${renderedCalcSpaceHeight}px` }}
                 className="w-full relative border-t border-dashed border-border-subtle bg-neutral-50 select-none"
               >
                 <div className="absolute inset-0 opacity-25 pointer-events-none bg-[radial-gradient(#9CA3AF_1.2px,transparent_1.2px)] [background-size:18px_18px]" />
@@ -222,6 +250,17 @@ export const ShareView: React.FC = () => {
               </p>
             </div>
           )}
+        </div>
+
+        <div className="flex flex-col gap-4 rounded-3xl border border-border-subtle bg-surface p-5 shadow-xs sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <p className="text-sm font-semibold text-text-main">把自己的錯題也整理起來</p>
+            <p className="mt-1 text-xs text-text-muted">上傳題目、記下訂正，集中複習。</p>
+          </div>
+          <Link to="/study?source=owned" className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-2.5 text-sm font-medium text-white active:scale-[0.98]">
+            整理自己的錯題
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </Link>
         </div>
       </div>
       <AuthModal/>
