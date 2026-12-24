@@ -38,8 +38,8 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     const expires=Math.floor(Date.now()/1000)+3600;
     for(const user of ['alice','bob'])await db.prepare('INSERT INTO auth_sessions(id,user_id,expires_at) VALUES(?,?,?)').bind(user,user,expires).run();
     const session=await sign({sub:'alice',sid:'alice',exp:expires},'test-external-only'),bobSession=await sign({sub:'bob',sid:'bob',exp:expires},'test-external-only');
-    async function call(path,token,method='GET',body){const headers={};if(token)headers.Authorization=`Bearer ${token}`;if(body!==undefined)headers['Content-Type']='application/json';return mf.dispatchFetch('http://localhost'+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});}
-    async function json(path,token,method='GET',body,status=200){const response=await call(path,token,method,body);const result=await response.json();assert.equal(response.status,status,`${method} ${path}: ${JSON.stringify(result)}`);return result;}
+    async function call(path,token,method='GET',body,conditions){const headers={...conditions};if(token)headers.Authorization=`Bearer ${token}`;if(body!==undefined)headers['Content-Type']='application/json';return mf.dispatchFetch('http://localhost'+path,{method,headers,body:body===undefined?undefined:JSON.stringify(body)});}
+    async function json(path,token,method='GET',body,status=200,conditions){const response=await call(path,token,method,body,conditions);const result=await response.json();assert.equal(response.status,status,`${method} ${path}: ${JSON.stringify(result)}`);return result;}
     const key=async(access,token=session)=>(await json('/api/keys',token,'POST',{description:access,access})).key;
     const reader=await key('read'),writer=await key('write'),other=await key('write',bobSession),legacy=await key('shortcut');
     const v='/api/v1';
@@ -114,5 +114,73 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     const repeatedUpload=await upload(writer);assert.equal((await repeatedUpload.json()).id,uploaded.id);
     assert.equal((await db.prepare('SELECT COUNT(*) n FROM collection_items WHERE source_item_id=?').bind(uploaded.id).first()).n,0);
     const prefix=reader.slice(0,16);await json('/api/keys/'+prefix,session,'DELETE');await json(v+'/questions',reader,'GET',undefined,401);
+
+    assert.deepEqual(practiceSchemaStatus(()=>[master],'worker/migrations/0024_practice_run_history.sql').missing,[]);
+    const deleter=await key('delete'),deletePrefix=deleter.slice(0,16);
+    assert.equal((await json('/api/keys',session)).keys.find(k=>k.key_prefix===deletePrefix).access,'delete');
+    assert.equal((await json(v+'/me',writer,'DELETE',undefined,403)).error.code,'DELETE_FORBIDDEN');
+    assert.equal((await call(v+'/me',deleter,'DELETE')).status,404);
+
+    const base='/api/study-sets/practice-sets/mixed-set', journal=base+'/runs/journal-1';
+    const journalRun=await json(base+'/runs',session,'POST',{id:'journal-1',historyVersion:1},201);
+    assert.equal(Date.parse(journalRun.history.deadlineAt)-Date.parse(journalRun.startedAt),30*60_000);
+    const sheet=await json(journal+'/sheet',session);
+    assert.equal(sheet.questions[0].content.correctAnswer,null);
+    assert.deepEqual(sheet.questions[0].tags,[]);
+    assert.equal(sheet.questions[1].explanation,'');
+    await json(journal+'/phase-transitions',session,'POST',{action:'reveal'},409);
+    await json(journal+'/history',bobSession,'GET',undefined,404);
+    await json(journal+'/history',deleter,'GET',undefined,401);
+    const entryId=sheet.questions[1].id, entryPath=journal+'/entries/'+entryId;
+    const onTime={answer:{kind:'choice',optionIds:['B']}, durationMs:300000, revisits:1, answerChanges:1, usedOriginalImage:false, answeredAt:at};
+    const event={eventId:'event-1',entryId,deviceSession:'device-1',sequence:1,kind:'answer',occurredAt:at,progress:onTime};
+    const answer={id:'journal-answer',runId:'journal-1',entryId,answer:{kind:'choice',optionIds:['A']},answeredAt:at};
+    await json(base+'/attempts',session,'POST',answer,409);
+    await json(journal+'/events',session,'POST',{events:[event]});
+    await json(journal+'/events',session,'POST',{events:[event]});
+    assert.equal((await json(journal+'/events?entryId='+entryId,session)).items.length,1);
+    const ink={strokes:[{color:'#6366f1',width:2,points:[[4,4,.5],[10,12,.5]]}],eraserMasks:[],calcSpaceHeight:360};
+    const snapshot={activeMs:300000,capturedAt:at,reason:'time',ink};
+    const firstDraft=await json(entryPath+'/snapshots/checkpoint',session,'PUT',snapshot);
+    const drafts=await json(entryPath+'/snapshots?atOrBeforeMs=300000&limit=1',session);
+    assert.equal(drafts.items[0].snapshotId,'checkpoint');
+    assert.equal(drafts.items[0].verified,1);
+    assert.ok(!('ink' in drafts.items[0]));
+    assert.deepEqual(await json(entryPath+'/assets/'+firstDraft.digest,session),ink);
+    await json(entryPath+'/assets/'+firstDraft.digest,bobSession,'GET',undefined,404);
+    const official={...onTime,finalSnapshotId:'final',finalInkDigest:firstDraft.digest};
+    await json(journal+'/phase-transitions',session,'POST',{action:'lock',entries:{[entryId]:official}});
+    const repeatedLock=await json(journal+'/phase-transitions',session,'POST',{action:'lock',entries:{}});
+    assert.deepEqual(repeatedLock.entries[entryId].answer,{kind:'choice',optionIds:['B']});
+    await json(entryPath+'/snapshots/final',session,'PUT',{...snapshot,ink:undefined,digest:firstDraft.digest,reason:'submit'});
+    await json(entryPath+'/snapshots/late',session,'PUT',{...snapshot,ink:null,reason:'leave'});
+    const afterLock=await json(entryPath+'/snapshots',session);
+    assert.equal(afterLock.items.find(s=>s.snapshotId==='final').verified,1);
+    assert.equal(afterLock.items.find(s=>s.snapshotId==='late').verified,0);
+    assert.equal((await json(journal+'/phase-transitions',session,'POST',{action:'reveal'})).questions[1].content.correctAnswer.optionIds[0],'A');
+    const graded=await json(base+'/attempts',session,'POST',answer);
+    assert.deepEqual(graded.responses[0].answer,{kind:'choice',optionIds:['B']});
+    assert.equal(graded.responses[0].result,'incorrect');
+    assert.equal(graded.responses[0].durationMs,300000);
+    const reviewPath=entryPath+'/review';
+    await json(reviewPath,session,'PUT',{reflection:'第一次檢討'},428);
+    const review=await json(reviewPath,session,'PUT',{reflection:'第一次檢討'},200,{'If-None-Match':'*'});
+    assert.equal(review.version,1);
+    await json(reviewPath,session,'PUT',{reflection:'過期修改'},412,{'If-Match':'"2"'});
+    await json(reviewPath,session,'DELETE',undefined,200,{'If-Match':'"1"'});
+    assert.deepEqual((await json(reviewPath,session)).reflection,null);
+    await json(reviewPath,session,'PUT',{reflection:'過期重送'},412,{'If-None-Match':'*'});
+    await json('/api/keys/'+deletePrefix,session,'DELETE');
+    assert.equal((await db.prepare('SELECT COUNT(*) n FROM external_api_delete_grants').first()).n,0);
+
+    const timed=base+'/runs/timed-journal';
+    await json(base+'/runs',session,'POST',{id:'timed-journal',historyVersion:1},201);
+    await json(timed+'/events',session,'POST',{events:[event]});
+    await db.prepare("UPDATE practice_run_history SET deadline_at='2000-01-01T00:00:00.000Z' WHERE run_id='timed-journal'").run();
+    await db.prepare("UPDATE practice_run_events SET received_at='1999-12-31T23:59:59.000Z' WHERE run_id='timed-journal'").run();
+    await json(timed+'/events',session,'POST',{events:[{...event,eventId:'event-2',sequence:2,progress:{...onTime,answer:answer.answer}}]});
+    const timedLock=await json(timed+'/phase-transitions',session,'POST',{action:'lock',entries:{[entryId]:{...official,answer:answer.answer}}});
+    assert.deepEqual(timedLock.entries[entryId].answer,{kind:'choice',optionIds:['B']});
+    assert.equal(timedLock.lockedAt,'2000-01-01T00:00:00.000Z');
   }finally{await mf.dispose();}
 });

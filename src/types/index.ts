@@ -56,7 +56,7 @@ export interface ApiKeyItem {
   key_prefix: string;
   description: string | null;
   created_at: string;
-  access?: 'shortcut' | 'read' | 'write';
+  access?: 'shortcut' | 'read' | 'write' | 'delete';
 }
 
 export interface DashboardData {

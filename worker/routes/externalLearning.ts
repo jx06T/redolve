@@ -11,7 +11,8 @@ import { weaknessTrends } from '../services/weaknessTrends';
 import { createWeakness, listWeaknesses } from '../services/weaknesses';
 import { authorizedImage } from '../services/authorizedImage';
 import { correctionImage } from '../services/externalCorrectionImage';
-import { completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getTextQuestion, listPracticeSetRuns, listPracticeSets, listTextQuestions, practiceRun, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
+import { completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getPracticeSetDetail, getRunSheet, getTextQuestion, listPracticeSetRuns, listPracticeSets, listTextQuestions, practiceRun, practiceSheet, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
+import { appendRunEvents, listRunHistory, lockRunHistory, readRunEvents, readRunInk, revealRunHistory, runReview, runSnapshots, saveRunSnapshot } from '../services/practiceRunHistory';
 import { importReport, listReports, readExternalReport } from '../services/externalReports';
 import { AIProviderError } from '../services/ai/providerError';
 import { externalOpenApi } from '../services/externalOpenApi';
@@ -47,10 +48,14 @@ externalLearningRouter.use('*',async(c,next)=>{
   if(!c.env.UPLOAD_LIMITER)return c.json({error:{code:'UNAVAILABLE',message:'速率限制尚未配置'}},503);
   if(!(await c.env.UPLOAD_LIMITER.limit({key:`external-auth:${c.req.header('CF-Connecting-IP')||'unknown'}`})).success){c.header('Retry-After','60');return c.json({error:{code:'RATE_LIMITED',message:'請稍後重試'}},429);}
   const prefix=token.slice(0,16);
-  const row=await c.env.DB.prepare(`SELECT k.user_id,g.access FROM api_keys k JOIN external_api_grants g ON g.key_hash=k.key_hash WHERE k.key_hash=? AND k.key_prefix=?`).bind(await hashExternalApiKey(token),prefix).first<{user_id:string;access:'read'|'write'}>();
+  const row=await c.env.DB.prepare(`SELECT k.user_id,g.access,d.key_hash IS NOT NULL can_delete
+    FROM api_keys k JOIN external_api_grants g ON g.key_hash=k.key_hash
+    LEFT JOIN external_api_delete_grants d ON d.key_hash=g.key_hash
+    WHERE k.key_hash=? AND k.key_prefix=?`).bind(await hashExternalApiKey(token),prefix).first<{user_id:string;access:'read'|'write';can_delete:number}>();
   if(row){
     if(!(await c.env.UPLOAD_LIMITER.limit({key:`external-user:${row.user_id}`})).success){c.header('Retry-After','60');return c.json({error:{code:'RATE_LIMITED',message:'請稍後重試'}},429);}
     if(row.access==='read'&&!noBodyMethods.includes(c.req.method))return c.json({error:{code:'READ_ONLY',message:'此金鑰只有唯讀權限'}},403);
+    if(c.req.method==='DELETE'&&!row.can_delete)return c.json({error:{code:'DELETE_FORBIDDEN',message:'此金鑰未授予刪除權限'}},403);
     c.set('userId',row.user_id);c.set('externalKeyPrefix',prefix);return next();
   }
   return c.json({error:{code:'UNAUTHORIZED',message:'金鑰無效或已撤銷'}},401);
@@ -153,11 +158,14 @@ function attachSetRoutes(router:Hono<Env>,external:boolean) {
   const present=(set:Awaited<ReturnType<typeof getPracticeSet>>)=>external?{...set,questions:set.questions.map(q=>({...q,imageUrl:q.imageUrl?.replace('/api/practice/questions/','/api/v1/questions/')||null}))}:set;
   router.get('/practice-sets',async c=>c.json(await listPracticeSets(c.env.DB,uid(c),c.req.query())));
   router.post('/practice-sets',async c=>c.json(present(await createPracticeSet(c.env.DB,uid(c),await body(c),author(c))),201));
-  router.post('/practice-sets/generate',async c=>c.json(present(await generatePracticeSet(c.env,uid(c),await body(c),author(c))),201));
-  router.get('/practice-sets/:id',async c=>c.json(present(await getPracticeSet(c.env.DB,uid(c),c.req.param('id')))));
+  router.post('/practice-sets/generate',async c=>{
+    const set=await generatePracticeSet(c.env,uid(c),await body(c),author(c));
+    return c.json(present(practiceSheet(set,external)),201);
+  });
+  router.get('/practice-sets/:id',async c=>c.json(present(await getPracticeSetDetail(c.env.DB,uid(c),c.req.param('id')))));
   router.patch('/practice-sets/:id',async c=>c.json(present(await updatePracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c)))));
   router.get('/practice-sets/:id/runs',async c=>c.json(await listPracticeSetRuns(c.env.DB,uid(c),c.req.param('id'),c.req.query())));
-  router.post('/practice-sets/:id/runs',async c=>c.json(await startPracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c),author(c)),201));
+  router.post('/practice-sets/:id/runs',async c=>c.json(await startPracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c),author(c),!external),201));
   router.get('/practice-sets/:id/runs/:runId',async c=>c.json(await practiceRun(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'))));
   router.post('/practice-sets/:id/runs/:runId/complete',async c=>c.json(await completePracticeSet(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'))));
   router.post('/practice-sets/:id/attempts',async c=>c.json(await submitSetResponse(c.env.DB,uid(c),c.req.param('id'),await body(c),author(c))));
@@ -172,5 +180,44 @@ practiceSetAppRouter.use('*',async(c,next)=>{
   if(c.req.header('Authorization')?.startsWith('Bearer rdv_'))return c.json({error:{code:'SESSION_REQUIRED',message:'請登入網站'}},403);
   await next();
 });
-practiceSetAppRouter.use('*',bodyLimit({maxSize:1_000_000}));
+practiceSetAppRouter.use('*',bodyLimit({maxSize:1_000_000,onError:c=>c.json({error:{code:'BODY_TOO_LARGE',message:'Request Body 超過限制'}},413)}));
 attachSetRoutes(practiceSetAppRouter,false);
+
+const journal = '/practice-sets/:id/runs/:runId';
+const historyArgs = (c:C) => [c.env.DB, uid(c), c.req.param('id')!, c.req.param('runId')!] as const;
+practiceSetAppRouter.use(journal+'/*',async(c,next)=>{ c.header('Cache-Control','private, no-store'); await next(); });
+practiceSetAppRouter.get(journal+'/sheet',async c=>c.json(await getRunSheet(...historyArgs(c))));
+practiceSetAppRouter.get(journal+'/history',async c=>c.json(await listRunHistory(...historyArgs(c))));
+practiceSetAppRouter.post(journal+'/phase-transitions',async c=>{
+  const data=await body(c);
+  if(data.action==='lock')return c.json(await lockRunHistory(...historyArgs(c),data));
+  if(data.action!=='reveal')invalid('未知的作答階段');
+  await revealRunHistory(...historyArgs(c));
+  return c.json(await getRunSheet(...historyArgs(c)));
+});
+practiceSetAppRouter.post(journal+'/events',async c=>c.json(await appendRunEvents(...historyArgs(c),await body(c))));
+practiceSetAppRouter.get(journal+'/events',async c=>{
+  return c.json(await readRunEvents(...historyArgs(c),c.req.query('entryId'),c.req.query()));
+});
+const journalEntry=journal+'/entries/:entryId';
+practiceSetAppRouter.get(journalEntry+'/snapshots',async c=>c.json(await runSnapshots(...historyArgs(c),c.req.param('entryId')!,c.req.query())));
+practiceSetAppRouter.put(journalEntry+'/snapshots/:snapshotId',async c=>c.json(await saveRunSnapshot(...historyArgs(c),c.req.param('entryId')!,c.req.param('snapshotId')!,await body(c))));
+practiceSetAppRouter.get(journalEntry+'/assets/:assetId',async c=>{
+  const ink=await readRunInk(...historyArgs(c),c.req.param('entryId')!,c.req.param('assetId')!);
+  return c.body(ink,200,{'Content-Type':'application/json; charset=utf-8'});
+});
+for(const path of [journal+'/review', journalEntry+'/review']){
+  practiceSetAppRouter.get(path,async c=>{
+    const review=(await runReview(...historyArgs(c),c.req.param('entryId')))!;
+    return c.json(review,200,{ETag:`"${review.version}"`});
+  });
+  practiceSetAppRouter.on(['PUT','DELETE'],path,async c=>{
+    const match=c.req.header('If-Match'), first=c.req.header('If-None-Match');
+    const version=first==='*'&&!match&&c.req.method==='PUT'?0:!first&&match&&/^"[1-9]\d*"$/.test(match)?Number(match.slice(1,-1)):null;
+    if(version===null)return c.json({error:{code:'PRECONDITION_REQUIRED', message:'請提供檢討版本'}},428);
+    const reflection=c.req.method==='DELETE'?null:text((await body(c)).reflection,16_000,'reflection');
+    const review=await runReview(...historyArgs(c),c.req.param('entryId'),{version,reflection});
+    if(!review)return c.json({error:{code:'STALE_REVIEW', message:'檢討已有新版本，請比對後重試'}},412);
+    return c.json(review,200,{ETag:`"${review.version}"`});
+  });
+}

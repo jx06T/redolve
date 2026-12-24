@@ -4,6 +4,8 @@ import type { PracticeSet, SetRun } from '../types/practiceSet';
 import { API_BASE } from '../services/api';
 import { PracticeImage } from './PracticeQuestionCard';
 import { RichText } from './RichText';
+import { PracticeRunEntryHistory, PracticeRunReview, PracticeRunTimeline } from './PracticeRunHistoryPanel';
+import { runPath } from '../services/practiceRunJournal';
 
 const results = {
   correct: { label: '答對', color: 'text-status-resolved' },
@@ -19,6 +21,8 @@ export function formatPracticeDuration(milliseconds: number) {
 
 export function PracticeSetRunResult({ set, run }: { set: PracticeSet; run: SetRun }) {
   const [image, setImage] = useState<string | null>(null);
+  const [historyEntry,setHistoryEntry]=useState<string|null>(null),[runReview,setRunReview]=useState(false),[timeline,setTimeline]=useState(false);
+  const path=runPath(set.id,run.id);
   const responses = new Map((run.responses || []).map(response => [response.entryId, response]));
   const summary = run.summary || { correct: 0, incorrect: 0, skipped: 0, durationMs: 0 };
   const counts = [['答對', summary.correct, results.correct.color], ['答錯', summary.incorrect, results.incorrect.color], ['略過', summary.skipped, results.skipped.color]] as const;
@@ -33,11 +37,16 @@ export function PracticeSetRunResult({ set, run }: { set: PracticeSet; run: SetR
       {summary.correct + summary.incorrect > 0 && <span>答對率 {Math.round(summary.correct / (summary.correct + summary.incorrect) * 100)}%</span>}
       {!run.completedAt && <span>未提交 {Math.max(0, set.questions.length - responses.size)} 題</span>}
     </div>
+    {run.history?.revealedAt&&(runReview?<PracticeRunReview path={path+'/review'} label="整卷檢討"/>:
+      <button type="button" className="min-h-11 rounded-xl border border-border-subtle px-3 py-2 text-sm" onClick={()=>setRunReview(true)}>整卷檢討</button>)}
+    {run.history&&(timeline?<PracticeRunTimeline path={path} questions={set.questions}/>:
+      <button type="button" className="min-h-11 rounded-xl border border-border-subtle px-3 py-2 text-sm" onClick={()=>setTimeline(true)}>整卷時間軸</button>)}
     <div className="space-y-2">
       {set.questions.map((question, index) => {
         const response = responses.get(question.id);
         const result = results[response?.result || 'pending'];
-        return <details key={question.id} className="rounded-xl border border-border-subtle p-3 text-sm">
+        return <details key={question.id} className="rounded-xl border border-border-subtle p-3 text-sm"
+          onToggle={event=>{if(!event.currentTarget.open&&historyEntry===question.id)setHistoryEntry(null);}}>
           <summary className="cursor-pointer">
             <span className="inline-flex w-[calc(100%-1rem)] flex-wrap items-center gap-x-2 gap-y-1">
               <span>第 {index + 1} 題</span><span className={`font-medium ${result.color}`}>{result.label}</span>
@@ -55,6 +64,8 @@ export function PracticeSetRunResult({ set, run }: { set: PracticeSet; run: SetR
               {question.explanation && <div className="rounded-xl bg-page-bg p-3"><p className="mb-1 font-medium">解說</p><RichText text={question.explanation} /></div>}
               <p className="text-xs text-text-muted">返回作答 {response.revisits} 次 · 修改答案 {response.answerChanges} 次</p>
             </> : <p className="text-text-muted">這題尚未提交作答。</p>}
+            {run.history&&(historyEntry===question.id?<PracticeRunEntryHistory path={path} question={question} revealed={!!run.history.revealedAt}/>:
+              <button type="button" className="min-h-11 rounded-xl border border-border-subtle px-3 py-2" onClick={()=>setHistoryEntry(question.id)}>回看草稿與作答歷程</button>)}
           </div>
         </details>;
       })}

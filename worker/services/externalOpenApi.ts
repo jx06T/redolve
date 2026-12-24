@@ -12,7 +12,7 @@ const response=(schema:object)=>({description:'Successful response',content:{'ap
 const errorResponse={description:'Request error',content:{'application/json':{schema:ref('Error')}}};
 const binaryResponse=(mime:string)=>({description:'Private image bytes',content:{[mime]:{schema:{type:'string',format:'binary'}}}});
 const read=(summary:string,schema:object,parameters:unknown[]=[])=>({summary,parameters,responses:{'200':response(schema),'401':errorResponse,'404':errorResponse,'429':errorResponse}});
-const write=(summary:string,request:string,parameters:unknown[]=[],status='201',result:object={type:'object'})=>({summary,description:'Requires a read/write external AI key.',parameters,
+const write=(summary:string,request:string,parameters:unknown[]=[],status='201',result:object={type:'object'})=>({summary,description:'Requires a read/write or read/write/delete external AI key.',parameters,
   requestBody:{required:true,content:{'application/json':{schema:ref(request)}}},responses:{[status]:response(result),'401':errorResponse,'403':errorResponse,'409':errorResponse,'422':errorResponse,'429':errorResponse,'503':errorResponse}});
 const paginated=(item:string)=>schemaObject({items:{type:'array',items:ref(item)},nextCursor:nullableString,hasMore:boolean},['items','nextCursor','hasMore']);
 const id=parameter('id'),runId=parameter('runId');
@@ -23,7 +23,7 @@ const settings=schemaObject({timeLimitMinutes:{type:['integer','null'],minimum:1
 const setInput={id:string,subjectId:string,title:string,settings:ref('SetSettings')};
 const finding=schemaObject({title:string,explanation:string,kind:{type:'string',enum:['other','unit_performance','error_pattern']},evidenceIds:strings,metricIds:strings,practiceQuestionIds:strings,weaknessIds:strings,suggestedAction:string},['title','explanation']);
 
-export const externalOpenApi={openapi:'3.1.0',info:{title:'Redolve External Learning API',version:'1.0.0',description:'Personal learning API. Use a dedicated external AI key. Read only is the default; write permits designated, non-destructive operations. Personal question IDs use owned: or saved: prefixes; immutable text exercises use text: IDs. All list cursors are opaque and should be returned unchanged.'},
+export const externalOpenApi={openapi:'3.1.0',info:{title:'Redolve External Learning API',version:'1.0.0',description:'Personal learning API. Use a dedicated external AI key. Read only is the default; read/write permits designated non-destructive operations. Read/write/delete additionally permits deletion operations when explicitly available in this contract. Personal question IDs use owned: or saved: prefixes; immutable text exercises use text: IDs. All list cursors are opaque and should be returned unchanged.'},
   servers:[{url:'https://redolve.jx06t.com/api/v1'}],security:[{BearerKey:[]}],
   paths:{
     '/openapi.json':{get:{...read('Get this public contract',{type:'object'}),security:[]}},

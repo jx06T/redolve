@@ -14,6 +14,7 @@ interface DrawCanvasProps {
   inkVisible?: boolean;
   calcSpaceHeight?: number;
   onSaveDrawData?: (drawData: DrawData) => void;
+  onSaveErasedDrawData?: (drawData: DrawData) => void;
   onExpandSpace?: (addedHeight: number) => void;
   activeTool?: 'pen' | 'highlighter' | 'eraser';
   activeColor?: string;
@@ -93,6 +94,7 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
   inkVisible = true,
   calcSpaceHeight = DEFAULT_CALC_SPACE_HEIGHT,
   onSaveDrawData,
+  onSaveErasedDrawData,
   activeTool = 'pen',
   activeColor = '#6366F1',
   activeWidth = 2,
@@ -224,7 +226,8 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
       updatedStrokes: Stroke[],
       updatedErasers: EraserMask[] = eraserMasksRef.current,
       currentHeight: number = canvasHeightRef.current,
-      currentWidth: number = canvasWidthRef.current
+      currentWidth: number = canvasWidthRef.current,
+      erased = false
     ) => {
       const activeBaseW = baseWidthRef.current || currentWidth || DEFAULT_BASE_WIDTH;
       const activeBaseH = baseHeightRef.current || currentHeight || 600;
@@ -238,11 +241,10 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
         expansions: [{ addedHeight: fallbackCalcHeight, atY: currentHeight }],
       };
       lastSavedDataJsonRef.current = JSON.stringify(payload);
-      if (onSaveDrawData) {
-        onSaveDrawData(payload);
-      }
+      const save = erased ? onSaveErasedDrawData ?? onSaveDrawData : onSaveDrawData;
+      save?.(payload);
     },
-    [onSaveDrawData]
+    [onSaveDrawData, onSaveErasedDrawData]
   );
 
   const rememberChange = (snapshot: Snapshot) => {
@@ -658,7 +660,7 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
       isErasingRef.current = false;
       if (hasErasedChangeRef.current) {
         if(erasingStartRef.current)rememberChange(erasingStartRef.current);
-        emitSave(strokesRef.current, eraserMasksRef.current, canvasHeightRef.current, canvasWidthRef.current);
+        emitSave(strokesRef.current, eraserMasksRef.current, canvasHeightRef.current, canvasWidthRef.current, true);
         hasErasedChangeRef.current = false;
       }
       erasingStartRef.current = null;
@@ -707,7 +709,7 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     endWorkInteraction(interactionToken.current);
     if(erasingStartRef.current && hasErasedChangeRef.current) {
       rememberChange(erasingStartRef.current);
-      emitSave(strokesRef.current, eraserMasksRef.current);
+      emitSave(strokesRef.current, eraserMasksRef.current, canvasHeightRef.current, canvasWidthRef.current, true);
     }
     erasingStartRef.current = null;
     hasErasedChangeRef.current = false;

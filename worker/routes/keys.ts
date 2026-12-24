@@ -18,7 +18,7 @@ keysRouter.post('/', async (c) => {
   const body = await c.req.json().catch(() => ({}));
   if(!body||typeof body!=='object'||Array.isArray(body))return c.json({error:{code:'INVALID_KEY',message:'金鑰設定不正確'}},422);
   const access = body.access ?? 'shortcut';
-  if (!['shortcut', 'read', 'write'].includes(access) || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 120)))
+  if (!['shortcut', 'read', 'write', 'delete'].includes(access) || (body.description !== undefined && (typeof body.description !== 'string' || body.description.length > 120)))
     return c.json({ error: { code: 'INVALID_KEY', message: '金鑰用途或權限無效' } }, 422);
   const description = body.description || (access === 'shortcut' ? 'iPad 捷徑 Key' : '外部 AI Key');
 
@@ -33,7 +33,8 @@ keysRouter.post('/', async (c) => {
     'INSERT INTO api_keys (key_hash, key_prefix, user_id, description) VALUES (?, ?, ?, ?)'
   )
     .bind(keyHash, keyPrefix, userId, description)];
-  if (access !== 'shortcut') statements.push(c.env.DB.prepare('INSERT INTO external_api_grants(key_hash,access) VALUES (?,?)').bind(keyHash, access));
+  if (access !== 'shortcut') statements.push(c.env.DB.prepare('INSERT INTO external_api_grants(key_hash,access) VALUES (?,?)').bind(keyHash, access === 'delete' ? 'write' : access));
+  if (access === 'delete') statements.push(c.env.DB.prepare('INSERT INTO external_api_delete_grants(key_hash) VALUES (?)').bind(keyHash));
   await c.env.DB.batch(statements);
 
   return c.json({
@@ -50,8 +51,9 @@ keysRouter.get('/', async (c) => {
   const userId = c.get('userId');
 
   const { results } = await c.env.DB.prepare(
-    `SELECT k.key_prefix,k.description,k.created_at,COALESCE(g.access,'shortcut') access FROM api_keys k
-     LEFT JOIN external_api_grants g ON g.key_hash=k.key_hash WHERE k.user_id = ? ORDER BY k.created_at DESC`
+    `SELECT k.key_prefix,k.description,k.created_at,CASE WHEN d.key_hash IS NOT NULL THEN 'delete' ELSE COALESCE(g.access,'shortcut') END access FROM api_keys k
+     LEFT JOIN external_api_grants g ON g.key_hash=k.key_hash
+     LEFT JOIN external_api_delete_grants d ON d.key_hash=g.key_hash WHERE k.user_id = ? ORDER BY k.created_at DESC`
   )
     .bind(userId)
     .all<Omit<ApiKeyRow, 'key_hash' | 'user_id'>>();

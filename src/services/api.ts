@@ -308,7 +308,7 @@ export async function fetchApiKeys(): Promise<{ keys: ApiKeyItem[] }> {
   return res.json();
 }
 
-export async function createApiKey(description?: string, access: 'shortcut' | 'read' | 'write' = 'shortcut'): Promise<{ key: string; key_prefix: string }> {
+export async function createApiKey(description?: string, access: 'shortcut' | 'read' | 'write' | 'delete' = 'shortcut'): Promise<{ key: string; key_prefix: string }> {
   const res = await requestApi(`${API_BASE}/keys`, {
     method: 'POST',
     headers: getAuthHeaders(),

@@ -20,7 +20,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
   const { showToast, currentUser, setAuthModalOpen } = useStore();
   const [newKey, setNewKey] = useState<string | null>(null);
   const [description, setDescription] = useState<string>('');
-  const [access, setAccess] = useState<'shortcut' | 'read' | 'write'>('read');
+  const [access, setAccess] = useState<'shortcut' | 'read' | 'write' | 'delete'>('read');
   const [isCopied, setIsCopied] = useState<boolean>(false);
   const [revokeKeyTarget, setRevokeKeyTarget] = useState<string | null>(null);
 
@@ -134,6 +134,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
           <select value={access} onChange={e => setAccess(e.target.value as typeof access)} className="block w-full mt-2 rounded-xl border border-border-subtle bg-surface px-3 py-2 text-sm text-text-main">
             <option value="read">外部 AI · 唯讀</option>
             <option value="write">外部 AI · 讀寫</option>
+            <option value="delete">外部 AI · 讀寫刪除</option>
             <option value="shortcut">iOS 捷徑</option>
           </select>
         </label>
@@ -176,7 +177,7 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
                 <div>
                   <div className="text-xs font-semibold text-text-main">
                     {k.description || '無備註'}
-                    <span className="ml-2 text-text-muted font-normal">{k.access === 'read' ? '唯讀' : k.access === 'write' ? '讀寫' : '捷徑'}</span>
+                    <span className="ml-2 text-text-muted font-normal">{k.access === 'read' ? '唯讀' : k.access === 'write' ? '讀寫' : k.access === 'delete' ? '讀寫刪除' : '捷徑'}</span>
                   </div>
                   <div className="text-[11px] font-mono text-text-muted mt-0.5">
                     前綴: {k.key_prefix}••••••••

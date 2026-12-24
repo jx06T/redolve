@@ -9,6 +9,8 @@ import type { Bindings } from '../types';
 import type { GenerationInput } from './ai/practiceGenerationPrompt';
 import { ExternalApiError } from './externalLearning';
 import type { TextQuestion, SetSettings, PracticeSet } from '../../src/types/practiceSet';
+import type { OfficialAnswer } from '../../src/types/practiceRunHistory';
+import { getRunHistory, publicHistory } from './practiceRunHistory';
 
 type EntryRow = {id:string;position:number;learning_question_id:string|null;revision_id:string|null;text_question_id:string|null;weakness_ids_json:string;content_json:string;tags_json:string;item_id:string|null;saved_ref_id:string|null;origin:'ai'|'external'|null;explanation:string|null};
 type SetRow = {id:string;subject_id:string;title:string;settings_json:string;version:number;created_at:string;updated_at:string;request_hash:string};
@@ -110,13 +112,31 @@ export async function getPracticeSet(db:D1Database,uid:string,id:string):Promise
     imageUrl:e.learning_question_id?`/api/practice/questions/${e.learning_question_id}/revisions/${e.revision_id}/image`:null}))};
 }
 
+export function practiceSheet(set:PracticeSet, revealed:boolean):PracticeSet {
+  if (revealed) return set;
+  return {...set, questions:set.questions.map(q=>({...q, content:{...q.content,correctAnswer:null}, tags:[], explanation:'', weaknessIds:[]}))};
+}
+
+export async function getRunSheet(db:D1Database,uid:string,setId:string,runId:string) {
+  const run = await practiceRun(db,uid,setId,runId);
+  const set = await getPracticeSet(db,uid,setId);
+  return practiceSheet(set,!run.history || Boolean(run.history.revealedAt));
+}
+
+export async function getPracticeSetDetail(db:D1Database,uid:string,setId:string) {
+  const set = await getPracticeSet(db,uid,setId);
+  const hidden = await db.prepare(`SELECT 1 FROM practice_set_runs r JOIN practice_run_history h ON h.run_id=r.id
+    WHERE r.user_id=? AND r.set_id=? AND h.revealed_at IS NULL LIMIT 1`).bind(uid,setId).first();
+  return practiceSheet(set,!hidden);
+}
+
 export async function createPracticeSet(db:D1Database,uid:string,raw:unknown,by:string) {
   const v=object(raw),id=opId(v.id),subjectId=await subject(db,uid,v.subjectId),title=text(v.title,160,'title'),opts=settings(v.settings),now=new Date().toISOString();
   if(!Array.isArray(v.questions)||!v.questions.length||v.questions.length>100) invalid('題組須包含 1 至 100 道題');
   const normalized=v.questions.map(q=>{const item=object(q);return {questionId:text(item.questionId,200,'questionId'),weaknessIds:ids(item.weaknessIds??[],12)};});
   const hash=await digest({id,subjectId,title,opts,normalized});
   const present=await db.prepare('SELECT request_hash FROM practice_sets WHERE id=? AND user_id=?').bind(id,uid).first<{request_hash:string}>();
-  if(present){if(present.request_hash!==hash) conflict('題組 id 已使用');return getPracticeSet(db,uid,id);}
+  if(present){if(present.request_hash!==hash) conflict('題組 id 已使用');return getPracticeSetDetail(db,uid,id);}
   const scope=await scopeTopics(db,uid,{subjectId}),entries:D1PreparedStatement[]=[];
   const allowed=await weaknessIdsAllowed(db,uid,subjectId,[...new Set(normalized.flatMap(q=>q.weaknessIds))]);if(!allowed) invalid('弱點 ID 不屬於本帳號或科目');
   const selected=[...new Set(normalized.map(q=>q.questionId))];
@@ -152,42 +172,66 @@ export async function updatePracticeSet(db:D1Database,uid:string,id:string,raw:u
   const title=v.title===undefined?row.title:text(v.title,160,'title'),opts=v.settings===undefined?row.settings_json:JSON.stringify(settings(v.settings));
   const result=await db.prepare(`UPDATE practice_sets SET title=?,settings_json=?,version=version+1,updated_at=? WHERE id=? AND user_id=? AND version=?
     AND (?=settings_json OR NOT EXISTS(SELECT 1 FROM practice_set_runs WHERE set_id=?))`).bind(title,opts,new Date().toISOString(),id,uid,version,opts,id).run();
-  if(!result.meta.changes)conflict('題組已更新，或已有作答而無法變更設定');return getPracticeSet(db,uid,id);
+  if(!result.meta.changes)conflict('題組已更新，或已有作答而無法變更設定');return getPracticeSetDetail(db,uid,id);
 }
-export async function startPracticeSet(db:D1Database,uid:string,setId:string,raw:unknown,by:string) {
-  const id=opId(object(raw).id),row=await setRow(db,uid,setId),hash=await digest({setId,id});
-  await db.prepare(`INSERT OR IGNORE INTO practice_set_runs(id,set_id,user_id,started_at,request_hash,created_by) VALUES(?,?,?,?,?,?)`).bind(id,row.id,uid,new Date().toISOString(),hash,by).run();
+export async function startPracticeSet(db:D1Database,uid:string,setId:string,raw:unknown,by:string, allowHistory=false) {
+  const v=object(raw),id=opId(v.id),row=await setRow(db,uid,setId),history=allowHistory&&v.historyVersion===1;
+  const hash=await digest(history?{setId,id,historyVersion:1}:{setId,id});
+  const now=new Date().toISOString(), opts=JSON.parse(row.settings_json) as SetSettings;
+  const writes=[db.prepare(`INSERT OR IGNORE INTO practice_set_runs(id,set_id,user_id,started_at,request_hash,created_by) VALUES(?,?,?,?,?,?)`).bind(id,row.id,uid,now,hash,by)];
+  if(history) writes.push(db.prepare(`INSERT OR IGNORE INTO practice_run_history(run_id,deadline_at)
+    SELECT id, CASE WHEN ? IS NULL THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ',started_at,?) END
+    FROM practice_set_runs WHERE id=? AND set_id=? AND user_id=? AND request_hash=?`)
+    .bind(opts.timeLimitMinutes, `+${opts.timeLimitMinutes ?? 0} minutes`,id,setId,uid,hash));
+  await db.batch(writes);
   const run=await db.prepare('SELECT id,set_id setId,started_at startedAt,completed_at completedAt,request_hash FROM practice_set_runs WHERE id=? AND user_id=? AND set_id=?').bind(id,uid,setId).first<{id:string;setId:string;startedAt:string;completedAt:string|null;request_hash:string}>();
-  if(!run||run.request_hash!==hash)conflict('練習輪次 id 已使用');const {request_hash,...publicRun}=run;return publicRun;
+  if(!run||run.request_hash!==hash)conflict('練習輪次 id 已使用');
+  const {request_hash,...publicRun}=run;
+  if(!history)return publicRun;
+  const state=await getRunHistory(db,uid,setId,id);
+  if(!state)conflict('無法建立作答歷程');
+  return {...publicRun,history:publicHistory(state)};
 }
 export async function practiceRun(db:D1Database,uid:string,setId:string,runId:string) {
   const run=await db.prepare('SELECT id,set_id setId,started_at startedAt,completed_at completedAt FROM practice_set_runs WHERE id=? AND set_id=? AND user_id=?').bind(runId,setId,uid).first<{id:string;setId:string;startedAt:string;completedAt:string|null}>();
   if(!run)missing('找不到練習紀錄');
+  const history=await getRunHistory(db,uid,setId,runId);
   const rows=(await db.prepare(`SELECT r.id,r.entry_id entryId,r.answer_json,r.result,r.grading_method gradingMethod,r.duration_ms durationMs,r.revisits,r.answer_changes answerChanges,r.answered_at answeredAt,r.original_attempt_id originalAttemptId,
     e.weakness_ids_json,e.learning_question_id learningQuestionId,e.text_question_id textQuestionId
     FROM practice_set_responses r JOIN practice_set_questions e ON e.id=r.entry_id WHERE r.run_id=? ORDER BY e.position`).bind(runId).all<{id:string;entryId:string;answer_json:string;result:'correct'|'incorrect'|'skipped';gradingMethod:'automatic'|'self'|null;durationMs:number;revisits:number;answerChanges:number;answeredAt:string;originalAttemptId:string|null;weakness_ids_json:string;learningQuestionId:string|null;textQuestionId:string|null}>()).results;
   const responses=rows.map(({answer_json,weakness_ids_json,...r})=>({...r,answer:JSON.parse(String(answer_json)),weaknessIds:JSON.parse(String(weakness_ids_json))}));
-  return {...run,responses,summary:{correct:rows.filter(r=>r.result==='correct').length,incorrect:rows.filter(r=>r.result==='incorrect').length,skipped:rows.filter(r=>r.result==='skipped').length,durationMs:rows.reduce((sum,r)=>sum+Number(r.durationMs),0)}};
+  return {...run,...(history?{history:publicHistory(history)}:{}),responses,summary:{correct:rows.filter(r=>r.result==='correct').length,incorrect:rows.filter(r=>r.result==='incorrect').length,skipped:rows.filter(r=>r.result==='skipped').length,durationMs:rows.reduce((sum,r)=>sum+Number(r.durationMs),0)}};
 }
 export async function submitSetResponse(db:D1Database,uid:string,setId:string,raw:unknown,by:string) {
   const v=object(raw),id=opId(v.id),runId=opId(v.runId),entryId=opId(v.entryId),run=await practiceRun(db,uid,setId,runId);
   const existing=await db.prepare('SELECT request_hash FROM practice_set_responses WHERE id=? AND run_id=? AND entry_id=?').bind(id,runId,entryId).first<{request_hash:string}>();
   const hash=await digest(v);if(existing){if(existing.request_hash!==hash)conflict('作答 id 已使用');return run;}
   if(run.completedAt)conflict('本輪已完成');
+  let official:OfficialAnswer|undefined;
+  if(run.history){
+    if(by!=='website')throw new ExternalApiError(403,'SESSION_REQUIRED','請在網站完成本輪核對');
+    if(!run.history.revealedAt)conflict('需要先鎖定答案並進入核對');
+    const history=await getRunHistory(db,uid,setId,runId);
+    official=(JSON.parse(history?.officialJson||'{}') as Record<string,OfficialAnswer>)[entryId] ??
+      {answer:null,durationMs:0,revisits:0,answerChanges:0,usedOriginalImage:false,answeredAt:null};
+  }
   const entry=await db.prepare(entriesSql+' AND e.id=?').bind(uid,setId,entryId).first<EntryRow>();if(!entry)missing('題目不屬於此題組');
   const prior=run.responses.find(r=>r.entryId===entryId);if(prior)conflict('此題已提交');
-  const duration=integer(v.durationMs??0,0,24*60*60*1000,'durationMs'),revisits=integer(v.revisits??0,0,10000,'revisits'),changes=integer(v.answerChanges??0,0,10000,'answerChanges');
-  const answeredAt=text(v.answeredAt,40,'answeredAt');if(!Number.isFinite(Date.parse(answeredAt)))invalid('answeredAt 格式不正確');
+  const duration=official?.durationMs??integer(v.durationMs??0,0,24*60*60*1000,'durationMs'),revisits=official?.revisits??integer(v.revisits??0,0,10000,'revisits'),changes=official?.answerChanges??integer(v.answerChanges??0,0,10000,'answerChanges');
+  const answeredAt=official?(official.answeredAt??run.history?.lockedAt??run.startedAt):text(v.answeredAt,40,'answeredAt');if(!Number.isFinite(Date.parse(answeredAt)))invalid('answeredAt 格式不正確');
   let result:'correct'|'incorrect'|'skipped'='skipped',gradingMethod:'automatic'|'self'|null=null,answer:LearningAnswer=null,originalAttemptId:string|null=null;
-  if(v.skipped!==true){
-    const content=JSON.parse(entry.content_json) as LearningContent;
-    try {const graded=gradePractice(content,v.answer as LearningAnswer,v.selfResult as string|undefined);({result,gradingMethod,answer}=graded);}catch(e){invalid((e as Error).message);}
+  const content=JSON.parse(entry.content_json) as LearningContent;
+  const auto=['single_choice','multiple_choice'].includes(content.questionType)&&content.correctAnswer?.kind==='choice';
+  const skip=official?(auto?!official.answer:v.skipped===true):v.skipped===true;
+  if(!skip){
+    try {const graded=gradePractice(content,official?official.answer:v.answer as LearningAnswer,v.selfResult as string|undefined);({result,gradingMethod,answer}=graded);}catch(e){invalid((e as Error).message);}
     if(entry.learning_question_id){
       const original=await submitAttempt(db,uid,{id,questionId:entry.learning_question_id,revisionId:entry.revision_id!,sessionId:runId,sessionItemId:`${runId}-${entryId}`,answer,
-        selfResult:gradingMethod==='self'?result:undefined,clientAnsweredAt:answeredAt,clientTimezone:typeof v.timezone==='string'?v.timezone:'UTC',usedOriginalImage:v.usedOriginalImage===true},by==='website'?undefined:by);
+        selfResult:gradingMethod==='self'?result:undefined,clientAnsweredAt:answeredAt,clientTimezone:typeof v.timezone==='string'?v.timezone:'UTC',usedOriginalImage:official?.usedOriginalImage??v.usedOriginalImage===true},by==='website'?undefined:by);
       result=original.result;gradingMethod=original.gradingMethod;originalAttemptId=original.id;
     }
   }
+  if(skip&&official)answer=official.answer;
   const insert=await db.prepare(`INSERT OR IGNORE INTO practice_set_responses(id,run_id,entry_id,answer_json,result,grading_method,duration_ms,revisits,answer_changes,answered_at,request_hash,submitted_by,original_attempt_id)
     SELECT ?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM practice_set_runs WHERE id=? AND user_id=? AND completed_at IS NULL)`).bind(id,runId,entryId,JSON.stringify(answer),result,gradingMethod,duration,revisits,changes,new Date(Date.parse(answeredAt)).toISOString(),hash,by,originalAttemptId,runId,uid).run();
   if(!insert.meta.changes){const winner=await db.prepare('SELECT request_hash FROM practice_set_responses WHERE id=? AND run_id=? AND entry_id=?').bind(id,runId,entryId).first<{request_hash:string}>();if(winner?.request_hash!==hash)conflict('作答已提交或題組已完成');}
@@ -195,6 +239,7 @@ export async function submitSetResponse(db:D1Database,uid:string,setId:string,ra
 }
 export async function completePracticeSet(db:D1Database,uid:string,setId:string,runId:string) {
   const run=await practiceRun(db,uid,setId,runId);if(run.completedAt)return run;
+  if(run.history&&!run.history.revealedAt)conflict('需要先交卷並核對答案');
   const changed=await db.prepare(`UPDATE practice_set_runs SET completed_at=? WHERE id=? AND user_id=? AND set_id=? AND completed_at IS NULL
     AND NOT EXISTS(SELECT 1 FROM practice_set_questions q WHERE q.set_id=? AND NOT EXISTS(SELECT 1 FROM practice_set_responses r WHERE r.run_id=? AND r.entry_id=q.id))`)
     .bind(new Date().toISOString(),runId,uid,setId,setId,runId).run();
@@ -209,7 +254,7 @@ export async function generatePracticeSet(env:Bindings,uid:string,raw:unknown,by
   const questionIds=ids(v.questionIds??[],10),weaknessIds=ids(v.weaknessIds??[],12),topicId=v.topicId==null?null:text(v.topicId,200,'topicId');
   const hash=await digest({id,subjectId,count,title,difficulty,instructions,opts,questionIds,weaknessIds,topicId});
   const existing=await db.prepare('SELECT request_hash FROM practice_sets WHERE id=? AND user_id=?').bind(id,uid).first<{request_hash:string}>();
-  if(existing){if(existing.request_hash!==hash)conflict('題組 id 已使用');return getPracticeSet(db,uid,id);}
+  if(existing){if(existing.request_hash!==hash)conflict('題組 id 已使用');return getPracticeSetDetail(db,uid,id);}
   if(!env.GEMINI_API_KEY)throw new ExternalApiError(503,'AI_UNAVAILABLE','尚未設定出題模型');
   if(!env.UPLOAD_LIMITER||!(await env.UPLOAD_LIMITER.limit({key:`practice-generation:${uid}`})).success)throw new ExternalApiError(429,'RATE_LIMITED','出題過於頻繁');
   const scope=await scopeTopics(db,uid,{subjectId,...(topicId?{topicId}:{})}),catalog=await listWeaknesses(db,uid,subjectId);

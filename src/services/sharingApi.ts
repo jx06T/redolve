@@ -38,15 +38,15 @@ export type SavedDetail = {
 export class SharingApiError extends Error {
   constructor(public status:number,public code:string,message:string){super(message);}
 }
-export async function sharingApi<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal):Promise<T>{
+export async function sharingApi<T>(path:string,method='GET',body?:unknown,signal?:AbortSignal,options?:{headers?:Record<string,string>;invalidateQuestions?:boolean}):Promise<T>{
   const response=await fetch(`${API_BASE}${path}`,{method,credentials:'include',cache:'no-store',signal,
-    headers:body===undefined?undefined:{'Content-Type':'application/json'},
+    headers:{...options?.headers,...(body===undefined?{}:{'Content-Type':'application/json'})},
     body:body===undefined?undefined:JSON.stringify(body)});
   const payload=await response.json().catch(()=>({})) as
     {error?:{code?:string;message?:string};message?:string};
   if(!response.ok) throw new SharingApiError(response.status,payload.error?.code||'REQUEST_FAILED',
     payload.error?.message||payload.message||'操作失敗');
-  if(!['GET','HEAD'].includes(method.toUpperCase()))questionListCache.invalidate();
+  if(options?.invalidateQuestions!==false&&!['GET','HEAD'].includes(method.toUpperCase()))questionListCache.invalidate();
   return payload as T;
 }
 export const imageUrl=(collectionId:string,entryId:string)=>

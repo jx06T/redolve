@@ -37,10 +37,9 @@ export function PracticeSetHistory({ set, onBack }: { set: PracticeSetSummary; o
     request.current = controller;
     setLoading(true); setError('');
     try {
-      const [run, questions] = await Promise.all([
-        requestPracticeSet<SetRun>(`${setPath}/runs/${encodeURIComponent(id)}`, 'GET', undefined, controller.signal),
-        questionSet ? Promise.resolve(questionSet) : requestPracticeSet<PracticeSet>(setPath, 'GET', undefined, controller.signal),
-      ]);
+      const runPath=`${setPath}/runs/${encodeURIComponent(id)}`;
+      const run=await requestPracticeSet<SetRun>(runPath, 'GET', undefined, controller.signal);
+      const questions=await requestPracticeSet<PracticeSet>(run.history?runPath+'/sheet':setPath, 'GET', undefined, controller.signal);
       if (!controller.signal.aborted) { setQuestionSet(questions); setSelected(run); }
     } catch (e) { if (!controller.signal.aborted) setError((e as Error).message); }
     finally { if (!controller.signal.aborted) setLoading(false); }
