@@ -15,6 +15,7 @@ import type { PracticeSet, PracticeSetSummary, SetEntry, SetRun } from '../types
 import { gradePractice } from '../types/practice';
 import { blankRunDraft, usePracticeRunJournal } from '../hooks/usePracticeRunJournal';
 import { clearRunSession, getRunDrafts, getRunSession, getRunSessions, putRunSession, runPath, syncOtherRuns, type RunDraft } from '../services/practiceRunJournal';
+import { confidenceLabels, type OfficialAnswer, type RunConfidence, type RunHistoryState } from '../types/practiceRunHistory';
 
 const button='min-h-11 rounded-xl border border-border-subtle bg-surface px-4 py-2 text-sm disabled:opacity-40';
 const primary=button+' border-primary/30 bg-primary/10 text-primary';
@@ -24,10 +25,10 @@ const selection=(entry:SetEntry)=>['single_choice','multiple_choice'].includes(e
 const automatic=(entry:SetEntry)=>selection(entry)&&entry.content.correctAnswer?.kind==='choice';
 const flattenTopics=(nodes:TaxonomyNode[]):TaxonomyNode[]=>nodes.flatMap(node=>[node,...flattenTopics(node.children||[])]);
 
-function SetQuestion({entry,draft,change,changeAnswer,changeInk,commitAnswer,clearInk,review,frozen,showTags,showHints,showAnswer}: {
+function SetQuestion({entry,draft,change,changeAnswer,changeInk,commitAnswer,clearInk,review,frozen,showTags,showHints,showAnswer,showConfidence}: {
   entry:SetEntry;draft:RunDraft;change:(patch:Partial<RunDraft>)=>void;
   changeAnswer:(answer:LearningAnswer,mode:'immediate'|'settle'|'compose')=>void;changeInk:(ink:DrawData,erased:boolean)=>void;
-  commitAnswer:()=>void;clearInk?:()=>void;review:boolean;frozen:boolean;showTags:boolean;showHints:boolean;showAnswer:boolean;
+  commitAnswer:()=>void;clearInk?:()=>void;review:boolean;frozen:boolean;showTags:boolean;showHints:boolean;showAnswer:boolean;showConfidence:boolean;
 }) {
   const tool=useStore(s=>s.tool),penColor=useStore(s=>s.penColor),penWidth=useStore(s=>s.penWidth);
   const [image,setImage]=useState(false);
@@ -42,6 +43,10 @@ function SetQuestion({entry,draft,change,changeAnswer,changeInk,commitAnswer,cle
       <span className="min-w-0 break-words">{option.label}　<RichText text={option.text} inline /></span></label>)}</fieldset>:<label className="block text-sm">本次答案<textarea readOnly={frozen} value={draft.answer?.kind==='text'?draft.answer.text:''}
         onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={e=>{composing.current=false;changeAnswer(e.currentTarget.value?{kind:'text',text:e.currentTarget.value}:null,'settle');}}
         onChange={e=>changeAnswer(e.target.value?{kind:'text',text:e.target.value}:null,composing.current?'compose':'settle')} onBlur={commitAnswer} rows={3} maxLength={16000} className="mt-2 w-full rounded-xl border border-border-subtle bg-page-bg p-3" /></label>}
+    {showConfidence&&<fieldset className="flex flex-wrap gap-2" disabled={frozen}><legend className="mb-1 text-xs text-text-muted">作答信心（選填）</legend>
+      {(Object.keys(confidenceLabels) as RunConfidence[]).map(value=><button key={value} type="button" aria-pressed={draft.confidence===value}
+        className={draft.confidence===value?primary:button} onClick={()=>change({confidence:draft.confidence===value?undefined:value})}>{confidenceLabels[value]}</button>)}
+    </fieldset>}
     {entry.imageUrl&&<button className={button} onClick={()=>{setImage(true);if(!frozen)change({usedOriginalImage:true});}}>檢視原圖</button>}
     {(showAnswer||review)&&<div className="rounded-xl bg-page-bg p-4 text-sm"><p>正解　<RichText text={displayAnswer(entry.content.correctAnswer,entry.content)} inline /></p>{(showHints||review)&&entry.explanation&&<RichText text={entry.explanation} className="mt-2" />}</div>}
     {review&&!automatic(entry)&&<div className="flex flex-wrap gap-2"><button className={button+(draft.selfResult==='correct'?' border-status-resolved bg-status-resolved/15':'')} onClick={()=>change({selfResult:'correct',skipped:false})}>答對</button><button className={button+(draft.selfResult==='incorrect'?' border-status-eraser bg-status-eraser/15':'')} onClick={()=>change({selfResult:'incorrect',skipped:false})}>答錯</button><button aria-pressed={draft.skipped} className={button+(draft.skipped?' bg-primary/10 text-primary':'')} onClick={()=>change({selfResult:undefined,skipped:true})}>略過</button></div>}
@@ -58,39 +63,79 @@ function SetQuestion({entry,draft,change,changeAnswer,changeInk,commitAnswer,cle
   </section>;
 }
 
-function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,onExit}: {
-  initialSet:PracticeSet;run:SetRun;uid:string;initialIndex:number;initialDrafts:Record<string,RunDraft>;onExit:()=>void;
+function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExtension,onExit}: {
+  initialSet:PracticeSet;run:SetRun;uid:string;initialIndex:number;initialDrafts:Record<string,RunDraft>;
+  initialExtension:Record<string,RunDraft>;onExit:()=>void;
 }) {
   const [set,setSet]=useState(initialSet),[index,setIndex]=useState(initialIndex),[review,setReview]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[done,setDone]=useState<SetRun|null>(run.completedAt?run:null),[now,setNow]=useState(Date.now());
-  const submission=useRef<Record<string,unknown>[]|null>(null),lock=useRef(false),lockedOnServer=useRef(Boolean(run.history?.lockedAt));
+  const [history,setHistory]=useState(run.history);
+  const submission=useRef<Record<string,unknown>[]|null>(null),lock=useRef(false);
   const entry=set.questions[index];
-  const limit=run.history?.deadlineAt?Date.parse(run.history.deadlineAt):set.settings.timeLimitMinutes?Date.parse(run.startedAt)+set.settings.timeLimitMinutes*60000:null;
+  const path=runPath(set.id,run.id);
+  const extending=!!history?.extensionStartedAt&&!history.extensionLockedAt;
+  const choosing=!!history?.deadlineAt&&!!history.lockedAt&&!history.revealedAt&&!history.extensionStartedAt;
+  const limit=history?.deadlineAt?Date.parse(history.deadlineAt):set.settings.timeLimitMinutes?Date.parse(run.startedAt)+set.settings.timeLimitMinutes*60000:null;
   const remaining=limit===null?null:Math.max(0,Math.ceil((limit-now)/1000));
-  const journal=usePracticeRunJournal(uid,set.id,run,initialDrafts,entry?.id,review||busy||lockedOnServer.current);
+  const currentRun={...run,history};
+  const official=usePracticeRunJournal(uid,set.id,currentRun,initialDrafts,entry?.id,review||busy||!!history?.lockedAt);
+  const extension=usePracticeRunJournal(uid,set.id,currentRun,initialExtension,entry?.id,!extending||busy,'extension');
+  const journal=extending?extension:official;
   const {drafts}=journal, draft=entry?(drafts[entry.id]||blank()):blank();
-  const savePosition=(next:number)=>{if(run.history&&!done)void putRunSession(uid,{set:initialSet,run,index:next}).catch(e=>setError(e.message));};
+  const savePosition=(next:number,state=history)=>{if(state&&!done)void putRunSession(uid,{set:initialSet,run:{...run,history:state},index:next}).catch(e=>setError(e.message));};
+  const canEdit=!review&&(extending||!history?.lockedAt&&remaining!==0);
   const navigate=(next:number)=>{
     if(next===index)return;
     const target=set.questions[next];
-    if(!review&&!lockedOnServer.current){if(entry)journal.leave(entry.id);if(target)journal.enter(target.id);}
+    if(canEdit){if(entry)journal.leave(entry.id);if(target)journal.enter(target.id);}
     setIndex(next);savePosition(next);
   };
-  const beginReview=async()=>{
-    if(lock.current||done||review)return;
+  const transition=async(action:()=>Promise<void>)=>{
+    if(lock.current||done)return;
     lock.current=true;setBusy(true);setError('');
-    try{
-      if(run.history){
-        const frozen=await journal.freeze(remaining===0?'timeout':'submit');
-        lockedOnServer.current=true;
-        if(frozen)journal.adoptOfficial(frozen.entries,set.questions.map(q=>q.id));
-        setSet(await journal.reveal());
-      }else if(entry)journal.leave(entry.id);
-      setReview(true);setIndex(0);savePosition(0);
-    }catch(e){setError((e as Error).message);}finally{lock.current=false;setBusy(false);}
+    try{await action();}catch(e){setError((e as Error).message);}finally{lock.current=false;setBusy(false);}
   };
-  useEffect(()=>{if(review||limit===null)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[review,limit]);
+  const adopt=(state:RunHistoryState,next=index)=>{setHistory(state);savePosition(next,state);};
+  const reveal=async(state?:RunHistoryState,entries?:Record<string,OfficialAnswer>)=>{
+    if(!entries){
+      const frozen=await api<RunHistoryState & {entries:Record<string,OfficialAnswer>}>(path+'/phase-transitions','POST',{action:'lock',entries:{}});
+      entries=frozen.entries;
+      state=frozen;
+    }
+    if(entries)official.adoptOfficial(entries,set.questions.map(q=>q.id));
+    setSet(await official.reveal());
+    if(state)adopt({...state,revealedAt:state.revealedAt||new Date().toISOString()},0);
+    setReview(true);setIndex(0);
+  };
+  const closeOfficial=()=>transition(async()=>{
+    if(!history){
+      if(entry)official.leave(entry.id);
+      setReview(true);setIndex(0);return;
+    }
+    const {entries,...state}=await official.freeze(remaining===0?'timeout':'submit');
+    adopt(state);
+    if(!history.deadlineAt||state.revealedAt)await reveal(state,entries);
+    else if(entries)official.adoptOfficial(entries,set.questions.map(q=>q.id));
+  });
+  const beginExtension=()=>transition(async()=>{
+    const {entries,...state}=await api<RunHistoryState & {entries:Record<string,OfficialAnswer>}>(path+'/phase-transitions','POST',{action:'startExtension'});
+    extension.initializeExtension(entries,official.draftRef.current);
+    const firstBlank=set.questions.findIndex(q=>!entries[q.id]?.answer);
+    const next=firstBlank<0?index:firstBlank;
+    adopt(state,next);setIndex(next);
+  });
+  const closeExtension=()=>transition(async()=>{const state=await extension.freeze('submit');adopt(state);await reveal(state);});
+  useEffect(()=>{if(review||history?.lockedAt||limit===null)return;const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer);},[review,limit,history?.lockedAt]);
   const expired=remaining===0;
-  useEffect(()=>{if((expired||run.history?.lockedAt)&&!review)void beginReview();},[expired,run.history?.lockedAt]);
+  useEffect(()=>{
+    if(!history?.lockedAt&&expired)void closeOfficial();
+    else if(extending&&!Object.keys(initialExtension).length){
+      void transition(async()=>{
+        const {entries,...state}=await api<RunHistoryState & {entries:Record<string,OfficialAnswer>}>(path+'/phase-transitions','POST',{action:'startExtension'});
+        extension.initializeExtension(entries,official.draftRef.current);adopt(state);
+      });
+    }
+    else if(run.history?.revealedAt||run.history?.extensionLockedAt)void transition(()=>reveal(run.history));
+  },[expired,run.id]);
   const skipped=(q:SetEntry,d:RunDraft)=>automatic(q)?!d.answer||d.answer.kind==='choice'&&!d.answer.optionIds.length:!!d.skipped||!d.answer&&!d.ink?.strokes.length&&!d.selfResult;
   const finish=async()=>{
     if(lock.current)return;setError('');
@@ -112,27 +157,37 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,onExit}: {
   </section>;
   if(!entry)return <p>題組目前沒有可用題目。</p>;
   const exit=async()=>{
-    if(!review&&!lockedOnServer.current)journal.leave(entry.id);
+    if(canEdit)journal.leave(entry.id);
     try{await journal.waitForLocalWrites();onExit();}catch(e){setError((e as Error).message);}
   };
-  const frozen=review||busy||expired||lockedOnServer.current;
+  if(choosing)return <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5">
+    <div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-lg font-semibold">正式作答已鎖定</h2>
+      <button className={button} disabled={busy} onClick={()=>void exit()}>離開練習</button></div>
+    <p className="text-sm text-text-muted">可以直接核對答案，也可以先繼續寫，延長作答會另外計時。</p>
+    <div className="flex flex-wrap gap-2"><button className={primary} disabled={busy} onClick={()=>void beginExtension()}>不看答案，繼續作答</button>
+      <button className={button} disabled={busy} onClick={()=>void transition(()=>reveal(history))}>結束並核對答案</button></div>
+    {error&&<p role="alert" className="text-sm text-status-eraser">{error}</p>}
+  </section>;
+  const frozen=busy||!canEdit;
   let autoResult:string|undefined;if(review&&automatic(entry)&&draft.answer){try{autoResult=gradePractice(entry.content,draft.answer).result;}catch{}}
-  return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={()=>void exit()}>離開練習</button></div>
+  return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`${extending?'延長作答 · ':''}第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&!extending&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={()=>void exit()}>離開練習</button></div>
     <div className="flex flex-wrap gap-1.5">{set.questions.map((q,i)=><button key={q.id} disabled={busy||!!submission.current} aria-current={i===index?'step':undefined} className={'size-10 rounded-xl border border-border-subtle text-xs '+(i===index?'bg-primary/15 text-primary':drafts[q.id]?.answer?'bg-status-resolved/10':'bg-surface')} onClick={()=>navigate(i)}>{i+1}</button>)}</div>
-    <SetQuestion key={entry.id} entry={entry} draft={draft} change={patch=>{if(!submission.current&&(!frozen||review))journal.update(entry.id,patch);}}
+    <SetQuestion key={`${extending?'extension':'official'}:${entry.id}`} entry={entry} draft={draft} change={patch=>{
+      if(!submission.current&&(!frozen||review))journal.update(entry.id,patch,'confidence' in patch?'confidence':undefined);
+    }}
       changeAnswer={(answer,mode)=>{if(!frozen)journal.changeAnswer(entry.id,answer,mode);}} commitAnswer={()=>{if(!frozen)journal.commitAnswer(entry.id);}}
       changeInk={(ink,erased)=>{if(!frozen)journal.updateInk(entry.id,ink,erased);}} clearInk={run.history?()=>journal.clearInk(entry.id):undefined}
-      review={review} frozen={frozen} showTags={!set.settings.hideTags} showAnswer={!run.history&&!set.settings.hideAnswers} showHints={!set.settings.hideHints}/>
+      review={review} frozen={frozen} showTags={!set.settings.hideTags} showAnswer={!history&&!set.settings.hideAnswers} showHints={!set.settings.hideHints} showConfidence={!!history&&!extending&&!review&&!history.lockedAt}/>
     {autoResult&&<p className={autoResult==='correct'?'text-status-resolved':'text-status-eraser'}>{autoResult==='correct'?'答對':'答錯'}</p>}
     {error&&<p role="alert" className="text-status-eraser text-sm">{error}</p>}
-    {run.history&&<p className="text-xs text-text-muted" role="status">{journal.localError||(journal.syncStatus==='saved'?'歷程已同步':journal.syncStatus==='pending'?'待同步':'同步失敗')}{journal.syncStatus==='failed'&&<button type="button" className="ml-2 underline" onClick={journal.retry}>重試</button>}</p>}
-    <div className="sticky bottom-16 md:bottom-2 z-10 grid grid-cols-3 gap-2 rounded-2xl border border-border-subtle bg-surface p-2"><button className={button} disabled={index===0||busy||!!submission.current} onClick={()=>navigate(index-1)}>上一題</button><button className={button} disabled={index===set.questions.length-1||busy||!!submission.current} onClick={()=>navigate(index+1)}>下一題</button><button className={primary} disabled={busy} onClick={()=>review?void finish():void beginReview()}>{busy?'儲存中…':review?submission.current?'重試儲存':'確認提交':run.history?'交卷並核對':'核對答案'}</button></div>
+    {history&&<p className="text-xs text-text-muted" role="status">{journal.localError||(official.syncStatus==='saved'?'歷程已同步':official.syncStatus==='pending'?'待同步':'同步失敗')}{(journal.localError||official.syncStatus==='failed')&&<button type="button" className="ml-2 underline" onClick={()=>{journal.retry();official.retry();}}>重試</button>}</p>}
+    <div className="sticky bottom-16 md:bottom-2 z-10 grid grid-cols-3 gap-2 rounded-2xl border border-border-subtle bg-surface p-2"><button className={button} disabled={index===0||busy||!!submission.current} onClick={()=>navigate(index-1)}>上一題</button><button className={button} disabled={index===set.questions.length-1||busy||!!submission.current} onClick={()=>navigate(index+1)}>下一題</button><button className={primary} disabled={busy} onClick={()=>review?void finish():extending?void closeExtension():history?.lockedAt?void transition(()=>reveal(history)):void closeOfficial()}>{busy?'儲存中…':review?submission.current?'重試儲存':'確認提交':extending?'結束延長':history?.lockedAt?'核對答案':history?.deadlineAt?'結束正式作答':history?'交卷並核對':'核對答案'}</button></div>
   </div>;
 }
 
 export function PracticeSetView(){
   const uid=useStore(s=>s.currentUser?.id),tree=useStore(s=>s.taxonomies),[params]=useSearchParams();
-  const [items,setItems]=useState<PracticeSetSummary[]>([]),[cursor,setCursor]=useState<string|null>(null),[subject,setSubject]=useState(params.get('subject')||''),[title,setTitle]=useState(''),[count,setCount]=useState(5),[difficulty,setDifficulty]=useState<'easy'|'medium'|'hard'>('medium'),[minutes,setMinutes]=useState(''),[instructions,setInstructions]=useState(''),[questionIds,setQuestionIds]=useState(params.get('questions')||''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[active,setActive]=useState<{uid:string;initialSet:PracticeSet;run:SetRun;initialIndex:number;initialDrafts:Record<string,RunDraft>}|null>(null);
+  const [items,setItems]=useState<PracticeSetSummary[]>([]),[cursor,setCursor]=useState<string|null>(null),[subject,setSubject]=useState(params.get('subject')||''),[title,setTitle]=useState(''),[count,setCount]=useState(5),[difficulty,setDifficulty]=useState<'easy'|'medium'|'hard'>('medium'),[minutes,setMinutes]=useState(''),[instructions,setInstructions]=useState(''),[questionIds,setQuestionIds]=useState(params.get('questions')||''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[active,setActive]=useState<{uid:string;initialSet:PracticeSet;run:SetRun;initialIndex:number;initialDrafts:Record<string,RunDraft>;initialExtension:Record<string,RunDraft>}|null>(null);
   const generationId=useRef<string|null>(null),locked=useRef(false);
   const [weaknessIds,setWeaknessIds]=useState(params.get('weaknesses')||'');
   const [topic,setTopic]=useState('');
@@ -172,7 +227,8 @@ export function PracticeSetView(){
       let run=pending.run;
       try{run=await api<SetRun>(runPath(id,run.id));}catch(e){if(!(e instanceof TypeError))throw e;}
       if(!run.completedAt){
-        setActive({uid,initialSet:pending.set,run,initialIndex:pending.index,initialDrafts:await getRunDrafts(uid,run.id)});
+        const [initialDrafts,initialExtension]=await Promise.all([getRunDrafts(uid,run.id),getRunDrafts(uid,run.id,'extension')]);
+        setActive({uid,initialSet:pending.set,run,initialIndex:pending.index,initialDrafts,initialExtension});
         return;
       }
       await clearRunSession(uid,id,run.id);
@@ -181,7 +237,7 @@ export function PracticeSetView(){
     const set=await api<PracticeSet>(run.history?runPath(id,run.id)+'/sheet':`/${id}`);
     if(!set.questions.length)throw Error('題組沒有可用題目');
     if(run.history)await putRunSession(uid,{set,run,index:0});
-    setActive({uid,initialSet:set,run,initialIndex:0,initialDrafts:{}});
+    setActive({uid,initialSet:set,run,initialIndex:0,initialDrafts:{},initialExtension:{}});
   };
   const generate=()=>void run(async()=>{const set=await api<PracticeSet>('/generate','POST',{id:generationId.current??(generationId.current=crypto.randomUUID()),subjectId:subject,topicId:topic||undefined,title:title.trim()||`${tree.find(t=>t.id===subject)?.label||'科目'} AI 練習`,count,difficulty,instructions,questionIds:questionIds.split(',').map(s=>s.trim()).filter(Boolean).slice(0,10),weaknessIds:weaknessIds.split(',').map(s=>s.trim()).filter(Boolean).slice(0,12),settings:{timeLimitMinutes:minutes?Number(minutes):null,hideTags:true,hideAnswers:true,hideHints:true}});await load();await start(set.id);generationId.current=null;});
   if(!uid)return <p className="p-5">請先登入以使用練習題組。</p>;

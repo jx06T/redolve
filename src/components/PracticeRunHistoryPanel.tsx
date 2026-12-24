@@ -2,15 +2,19 @@ import { useEffect, useRef, useState } from 'react';
 import type { DrawData } from '../types';
 import { displayAnswer } from '../types/learning';
 import type { SetEntry } from '../types/practiceSet';
-import type { RunEvent, RunReview, RunSnapshot } from '../types/practiceRunHistory';
+import { confidenceLabels, type RunEvent, type RunPhase, type RunReview, type RunSnapshot } from '../types/practiceRunHistory';
 import { requestPracticeSet as api } from '../services/practiceSetService';
 import { SharingApiError } from '../services/sharingApi';
 import { DrawCanvas } from './DrawCanvas';
 import { RichText } from './RichText';
+import { useStore } from '../store/useStore';
+import { FloatingPenToolbar } from './FloatingPenToolbar';
+import { downloadPracticeJson } from '../services/practiceRunExport';
 
 const button='min-h-11 rounded-xl border border-border-subtle bg-surface px-3 py-2 text-sm disabled:opacity-50';
-const reasons={time:'定時留存',leave:'離題',erase:'擦除前',clear:'清空前',submit:'交卷',timeout:'時間到'};
-const eventNames={enter:'進題',leave:'離題',firstStroke:'落筆',answer:'答案變更',background:'離開前景',foreground:'回到前景'};
+const reasons={time:'定時留存',leave:'離題',erase:'擦除前',clear:'清空前',submit:'交卷',timeout:'時間到',manual:'手動保存'};
+const eventNames={enter:'進題',leave:'離題',firstStroke:'落筆',answer:'答案變更',background:'離開前景',foreground:'回到前景',confidence:'信心標記'};
+const phaseLabels:Record<RunPhase,string>={official:'正式作答',extension:'延長作答',review:'訂正'};
 const time=(ms:number)=>`${Math.floor(ms/60_000)}:${String(Math.floor(ms/1000)%60).padStart(2,'0')}`;
 type HistoryPage<T>={items:T[];nextCursor:string|null};
 
@@ -34,7 +38,7 @@ export function PracticeRunTimeline({path,questions}: {path:string;questions:Set
     <h3 className="font-medium">整卷作答時間軸</h3>
     <ol className="space-y-1">{items.map(event=><li key={event.eventId} className="flex flex-wrap gap-x-3">
       <time className="tabular-nums text-text-muted" dateTime={event.receivedAt}>{new Date(event.receivedAt).toLocaleTimeString()}</time>
-      <span>第 {positions.get(event.entryId)??'—'} 題 · {eventNames[event.kind]}{event.verified===false?' · 未驗證':''}</span>
+      <span>第 {positions.get(event.entryId)??'—'} 題 · {event.phase==='extension'?'延長 · ':''}{eventNames[event.kind]}{event.verified===false?' · 未驗證':''}</span>
       <span className="text-text-muted">累計 {time(event.progress.durationMs)}</span>
     </li>)}</ol>
     {busy&&<p className="text-text-muted" role="status">載入時間軸…</p>}
@@ -44,8 +48,9 @@ export function PracticeRunTimeline({path,questions}: {path:string;questions:Set
   </section>;
 }
 
-export function PracticeRunReview({path,label}: {path:string;label:string}) {
+export function PracticeRunReview({path,label,showCause=false}: {path:string;label:string;showCause?:boolean}) {
   const [version,setVersion]=useState<number|null>(null),[value,setValue]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
+  const [cause,setCause]=useState('');
   const [newVersion,setNewVersion]=useState<RunReview|null>(null);
   const scope=useRef<AbortController|null>(null);
   function read() {
@@ -54,7 +59,7 @@ export function PracticeRunReview({path,label}: {path:string;label:string}) {
     scope.current=controller;
     setMessage('');setBusy(true);
     void api<RunReview>(path,'GET',undefined,controller.signal).then(review=>{
-      setVersion(review.version);setValue(review.reflection??'');
+      setVersion(review.version);setValue(review.reflection??'');setCause(review.cause??'');
     }).catch(e=>{if(!controller.signal.aborted)setMessage(e.message);}).finally(()=>{if(!controller.signal.aborted)setBusy(false);});
   }
   useEffect(()=>{read();return()=>scope.current?.abort();},[path]);
@@ -63,10 +68,10 @@ export function PracticeRunReview({path,label}: {path:string;label:string}) {
     setBusy(true);setMessage('');setNewVersion(null);
     const signal=scope.current?.signal;
     try{
-      const saved=await api<RunReview>(path,remove?'DELETE':'PUT',remove?undefined:{reflection:value},signal,
+      const saved=await api<RunReview>(path,remove?'DELETE':'PUT',remove?undefined:{reflection:value,...(showCause?{cause}:{})},signal,
         version?{'If-Match':`"${version}"`}:{'If-None-Match':'*'});
       setVersion(saved.version);setMessage(remove?'已刪除':'已儲存');
-      if(remove)setValue('');
+      if(remove){setValue('');setCause('');}
     }catch(e){
       if(signal?.aborted)return;
       setMessage((e as Error).message);
@@ -78,12 +83,15 @@ export function PracticeRunReview({path,label}: {path:string;label:string}) {
   return <section className="space-y-2 rounded-xl bg-page-bg p-3">
     <label className="block">{label}<textarea rows={4} maxLength={16000} value={value} onChange={e=>setValue(e.target.value)}
       className="mt-2 block w-full rounded-xl border border-border-subtle bg-surface p-3" disabled={version===null||busy}/></label>
+    {showCause&&<label className="block">為何卡住（選填）<textarea rows={2} maxLength={2000} value={cause} onChange={e=>setCause(e.target.value)}
+      className="mt-2 block w-full rounded-xl border border-border-subtle bg-surface p-3" disabled={version===null||busy}/></label>}
     {newVersion&&<div className="space-y-2"><p className="text-text-muted">伺服器上的版本</p>
       <RichText text={newVersion.reflection||'已刪除'} />
+      {newVersion.cause&&<RichText text={newVersion.cause}/>}
       <button className={button} onClick={()=>{setVersion(newVersion.version);setNewVersion(null);setMessage('已保留編輯中的文字，可再次儲存');}}>保留我的文字並選用新版號</button>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      <button className={button} disabled={busy||version===null||!value.trim()||!!newVersion} onClick={()=>void save()}>儲存檢討</button>
+      <button className={button} disabled={busy||version===null||(!value.trim()&&!cause.trim())||!!newVersion} onClick={()=>void save()}>儲存檢討</button>
       <button className={button} disabled={busy||!version||!!newVersion} onClick={()=>void save(true)}>刪除檢討</button>
       {version===null&&message&&<button className={button} onClick={read}>重試</button>}
       <span className="text-xs text-text-muted" role="status">{busy?'處理中…':message}</span>
@@ -91,22 +99,51 @@ export function PracticeRunReview({path,label}: {path:string;label:string}) {
   </section>;
 }
 
-export function PracticeRunEntryHistory({path,question,revealed}: {path:string;question:SetEntry;revealed:boolean}) {
+function CorrectionSnapshot({path,initial,onSave,onCancel}: {path:string;initial:DrawData|null;onSave:()=>void;onCancel:()=>void}) {
+  const tool=useStore(s=>s.tool),color=useStore(s=>s.penColor),width=useStore(s=>s.penWidth);
+  const [ink,setInk]=useState<DrawData|null>(initial),[height,setHeight]=useState(initial?.calcSpaceHeight??360);
+  const [busy,setBusy]=useState(false),[error,setError]=useState('');
+  const started=useRef(performance.now());
+  const request=useRef<{id:string;ink:DrawData;activeMs:number;capturedAt:string}|null>(null);
+  async function save(){
+    if(busy||!ink?.strokes.length)return;
+    const {id,...snapshot}=request.current??(request.current={id:crypto.randomUUID(),ink,activeMs:Math.round(performance.now()-started.current),capturedAt:new Date().toISOString()});
+    setBusy(true);setError('');
+    try{await api(`${path}/snapshots/${id}`,'PUT',{...snapshot,reason:'manual',phase:'review'});onSave();}
+    catch(e){setError((e as Error).message);}
+    finally{setBusy(false);}
+  }
+  return <section className="space-y-2">
+    <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">訂正草稿</span><button className={button} type="button" disabled={busy} onClick={()=>setHeight(n=>n+160)}>延伸畫布</button></div>
+    <div data-practice-scratchpad className="relative overflow-hidden rounded-xl border border-border-subtle bg-page-bg" style={{height}}>
+      <DrawCanvas initialDrawData={ink} calcSpaceHeight={height} activeTool={tool} activeColor={color} activeWidth={width} readOnly={busy}
+        onSaveDrawData={data=>{request.current=null;setInk(data);}}/>
+    </div>
+    <FloatingPenToolbar/>
+    {error&&<p role="alert" className="text-status-eraser">{error}</p>}
+    <div className="flex flex-wrap gap-2"><button className={button} type="button" onClick={()=>void save()} disabled={busy||!ink?.strokes.length}>保存訂正快照</button>
+      <button className={button} type="button" onClick={onCancel} disabled={busy}>取消</button></div>
+  </section>;
+}
+
+export function PracticeRunEntryHistory({path,question,revealed,hasExtension,blankAnswer}: {path:string;question:SetEntry;revealed:boolean;hasExtension:boolean;blankAnswer:boolean}) {
   const [snapshots,setSnapshots]=useState<RunSnapshot[]>([]),[snapshotCursor,setSnapshotCursor]=useState<string|null>(null);
   const [events,setEvents]=useState<RunEvent[]>([]),[eventCursor,setEventCursor]=useState<string|null>(null);
   const [selected,setSelected]=useState<RunSnapshot|null>(null),[ink,setInk]=useState<DrawData|null>(null);
   const [loading,setLoading]=useState(true),[error,setError]=useState('');
   const [reviewOpen,setReviewOpen]=useState(false);
+  const [phase,setPhase]=useState<RunPhase>('official'),[editingCorrection,setEditingCorrection]=useState(false);
   const scope=useRef<AbortController|null>(null), inkRequest=useRef<AbortController|null>(null);
   const entryPath=`${path}/entries/${encodeURIComponent(question.id)}`;
   const eventPath=`${path}/events?entryId=${encodeURIComponent(question.id)}`;
+  const snapshotPath=`${entryPath}/snapshots?phase=${phase}`;
   async function load() {
     scope.current?.abort();inkRequest.current?.abort();
     const controller=new AbortController();scope.current=controller;
     setLoading(true);setError('');setSelected(null);setInk(null);
     try{
       const [drafts,timeline]=await Promise.all([
-        api<HistoryPage<RunSnapshot>>(entryPath+'/snapshots','GET',undefined,controller.signal),
+        api<HistoryPage<RunSnapshot>>(snapshotPath,'GET',undefined,controller.signal),
         api<HistoryPage<RunEvent>>(eventPath,'GET',undefined,controller.signal),
       ]);
       setSnapshots(drafts.items);setSnapshotCursor(drafts.nextCursor);
@@ -114,13 +151,13 @@ export function PracticeRunEntryHistory({path,question,revealed}: {path:string;q
     }catch(e){if(!controller.signal.aborted)setError((e as Error).message);}
     finally{if(!controller.signal.aborted)setLoading(false);}
   }
-  useEffect(()=>{void load();return()=>{scope.current?.abort();inkRequest.current?.abort();};},[entryPath]);
+  useEffect(()=>{void load();return()=>{scope.current?.abort();inkRequest.current?.abort();};},[snapshotPath]);
   async function page(kind:'snapshots'|'events') {
     setLoading(true);setError('');
     const signal=scope.current?.signal;
     try {
       if(kind==='snapshots'&&snapshotCursor){
-        const next=await api<HistoryPage<RunSnapshot>>(entryPath+'/snapshots?cursor='+encodeURIComponent(snapshotCursor),'GET',undefined,signal);
+        const next=await api<HistoryPage<RunSnapshot>>(snapshotPath+'&cursor='+encodeURIComponent(snapshotCursor),'GET',undefined,signal);
         setSnapshots(old=>[...old,...next.items]);setSnapshotCursor(next.nextCursor);
       }
       if(kind==='events'&&eventCursor){
@@ -138,27 +175,40 @@ export function PracticeRunEntryHistory({path,question,revealed}: {path:string;q
     try{setInk(await api<DrawData>(entryPath+'/assets/'+snapshot.digest,'GET',undefined,controller.signal));}
     catch(e){if(!controller.signal.aborted)setError((e as Error).message);}
   }
+  const phaseOptions:RunPhase[]=['official',...(hasExtension?['extension' as const]:[]),...(revealed?['review' as const]:[])];
+  const phaseEvents=events.filter(event=>(event.phase??'official')===phase);
   return <section className="space-y-4 border-t border-border-subtle pt-3">
     <div className="flex flex-wrap items-center justify-between gap-2"><h3 className="font-medium">本次草稿與答案變更</h3>
-      <button className={button} onClick={()=>void load()} disabled={loading}>重新載入</button></div>
+      <button className={button} onClick={()=>void load()} disabled={loading||editingCorrection}>重新載入</button></div>
+    {phaseOptions.length>1&&<div className="flex flex-wrap gap-2" aria-label="草稿階段">{phaseOptions.map(option=>
+      <button key={option} className={button+(option===phase?' bg-primary/10 text-primary':'')} type="button" aria-pressed={phase===option}
+        disabled={editingCorrection} onClick={()=>setPhase(option)}>{phaseLabels[option]}</button>)}</div>}
     {loading&&<p className="text-text-muted" role="status">載入歷程…</p>}
     {error&&<p className="text-status-eraser" role="alert">{error}</p>}
     {!loading&&!error&&!snapshots.length&&<p className="text-text-muted">目前沒有留存的草稿。</p>}
-    <div className="flex flex-wrap gap-2">{snapshots.map(snapshot=><button key={snapshot.snapshotId} className={button}
+    {phase==='official'&&blankAnswer&&snapshots.some(snapshot=>snapshot.digest)&&<p className="text-sm text-text-muted">正式作答有草稿，答案欄留白。</p>}
+    {!editingCorrection&&<div className="flex flex-wrap gap-2">{snapshots.map(snapshot=><button key={snapshot.snapshotId} className={button}
       aria-pressed={selected?.snapshotId===snapshot.snapshotId} onClick={()=>void open(snapshot)}>
-      {time(snapshot.activeMs)} · {reasons[snapshot.reason]}{snapshot.verified?'':' · 未驗證'}
-    </button>)}{snapshotCursor&&<button className={button} disabled={loading} onClick={()=>void page('snapshots')}>更多草稿</button>}</div>
-    {selected&&(selected.digest?ink?<div key={selected.snapshotId} className="overflow-auto rounded-xl border border-border-subtle bg-page-bg">
-      <div className="relative" style={{height:ink.calcSpaceHeight??360}}><DrawCanvas initialDrawData={ink} calcSpaceHeight={ink.calcSpaceHeight??360} readOnly/></div>
+      {phase==='review'?new Date(snapshot.capturedAt).toLocaleString():time(snapshot.activeMs)} · {reasons[snapshot.reason]}{snapshot.verified?'':' · 未驗證'}
+    </button>)}{snapshotCursor&&<button className={button} disabled={loading} onClick={()=>void page('snapshots')}>更多草稿</button>}</div>}
+    {!editingCorrection&&selected&&(selected.digest?ink?<div key={selected.snapshotId} className="space-y-2">
+      <div className="overflow-auto rounded-xl border border-border-subtle bg-page-bg">
+        <div className="relative" style={{height:ink.calcSpaceHeight??360}}><DrawCanvas initialDrawData={ink} calcSpaceHeight={ink.calcSpaceHeight??360} readOnly/></div>
+      </div>
+      <button className={button} type="button" onClick={()=>downloadPracticeJson(`redolve-${phase}-${selected.snapshotId}`,{entryId:question.id,snapshot:selected,ink})}>匯出這份快照</button>
     </div>:!error&&<p role="status" className="text-text-muted">載入筆跡…</p>:<p className="text-text-muted">這個時間點的草稿是空白。</p>)}
-    {!!events.length&&<details><summary className="cursor-pointer font-medium">作答時間軸</summary>
-      <ol className="mt-2 space-y-1">{events.map(event=><li key={event.eventId} className="flex flex-wrap items-baseline gap-x-3 rounded-xl bg-page-bg px-3 py-2">
+    {phase==='review'&&revealed&&(editingCorrection?<CorrectionSnapshot path={entryPath} initial={ink} onCancel={()=>setEditingCorrection(false)}
+      onSave={()=>{setEditingCorrection(false);void load();}}/>:
+      <button type="button" className={button} onClick={()=>setEditingCorrection(true)}>{ink?'接續這份訂正稿':'新增訂正快照'}</button>)}
+    {phase!=='review'&&(!!phaseEvents.length||eventCursor)&&<details><summary className="cursor-pointer font-medium">作答時間軸</summary>
+      <ol className="mt-2 space-y-1">{phaseEvents.map(event=><li key={event.eventId} className="flex flex-wrap items-baseline gap-x-3 rounded-xl bg-page-bg px-3 py-2">
         <span className="tabular-nums text-text-muted">{time(event.progress.durationMs)}</span><span>{eventNames[event.kind]}{event.verified===false?' · 未驗證':''}</span>
         {event.kind==='answer'&&<RichText inline text={event.progress.answer?displayAnswer(event.progress.answer,question.content):'清空答案'} />}
+        {event.kind==='confidence'&&<span>{event.progress.confidence?confidenceLabels[event.progress.confidence]:'已清除'}</span>}
       </li>)}</ol>
       {eventCursor&&<button className={button} disabled={loading} onClick={()=>void page('events')}>更多事件</button>}
     </details>}
-    {revealed&&(reviewOpen?<PracticeRunReview path={entryPath+'/review'} label="我的逐題檢討"/>:
+    {revealed&&(reviewOpen?<PracticeRunReview path={entryPath+'/review'} label="我的逐題檢討" showCause/>:
       <button className={button} onClick={()=>setReviewOpen(true)}>我的檢討</button>)}
   </section>;
 }

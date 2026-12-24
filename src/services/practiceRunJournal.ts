@@ -1,13 +1,13 @@
 import { openDB, type DBSchema } from 'idb';
 import type { DrawData } from '../types';
 import type { PracticeSet, SetRun } from '../types/practiceSet';
-import type { OfficialAnswer, RunEvent, SnapshotReason } from '../types/practiceRunHistory';
+import type { OfficialAnswer, RunEvent, RunPhase, SnapshotReason } from '../types/practiceRunHistory';
 import { requestPracticeSet as api } from './practiceSetService';
 import { SharingApiError } from './sharingApi';
 
 export type RunDraft = OfficialAnswer & { ink?: DrawData; checkpointMs?: number; selfResult?: 'correct'|'incorrect'; skipped?: boolean };
 export type SnapshotJob = {
-  entryId:string; snapshotId:string; activeMs:number; capturedAt:string; reason:SnapshotReason; ink:DrawData|null;
+  entryId:string; snapshotId:string; activeMs:number; capturedAt:string; reason:SnapshotReason; ink:DrawData|null; phase?:RunPhase;
 };
 type Job = {scope:string; path:string; event:RunEvent} | {scope:string; path:string; snapshot:SnapshotJob};
 type Session = { set:PracticeSet; run:SetRun; index:number };
@@ -34,17 +34,21 @@ export async function clearRunSession(uid:string,setId:string,runId:string) {
   if(existing?.run.id===runId)await tx.store.delete([uid,setId]);
   await tx.done;
 }
-export async function getRunDrafts(uid:string,runId:string) {
+export async function getRunDrafts(uid:string,runId:string,phase:'official'|'extension'='official') {
   const tx=(await db()).transaction('drafts');
   const range=IDBKeyRange.bound([uid,runId,''],[uid,runId,'\uffff']);
   const result:Record<string,RunDraft>={};
-  for(let cursor=await tx.store.openCursor(range);cursor;cursor=await cursor.continue())result[cursor.key[2]]=cursor.value;
+  for(let cursor=await tx.store.openCursor(range);cursor;cursor=await cursor.continue()){
+    const key=cursor.key[2];
+    if(phase==='extension'&&key.startsWith('extension:'))result[key.slice('extension:'.length)]=cursor.value;
+    if(phase==='official'&&!key.startsWith('extension:'))result[key]=cursor.value;
+  }
   return result;
 }
-export async function storeRunDraft(uid:string,setId:string,runId:string,entryId:string,draft:RunDraft,event?:RunEvent,snapshot?:SnapshotJob) {
+export async function storeRunDraft(uid:string,setId:string,runId:string,entryId:string,draft:RunDraft,event?:RunEvent,snapshot?:SnapshotJob,phase:'official'|'extension'='official') {
   const tx=(await db()).transaction(['drafts','outbox'],'readwrite');
   const scope=JSON.stringify([uid,runId]),path=runPath(setId,runId);
-  const writes:Promise<unknown>[]=[tx.objectStore('drafts').put(draft,[uid,runId,entryId])];
+  const writes:Promise<unknown>[]=[tx.objectStore('drafts').put(draft,[uid,runId,phase==='extension'?`extension:${entryId}`:entryId])];
   if(event)writes.push(tx.objectStore('outbox').put({scope,path,event},event.eventId));
   if(snapshot)writes.push(tx.objectStore('outbox').put({scope,path,snapshot},snapshot.snapshotId));
   await Promise.all([...writes,tx.done]);
@@ -99,6 +103,6 @@ export async function syncOtherRuns(uid:string,activeRunId:string|undefined,sign
 }
 
 export function toOfficial(draft: RunDraft): OfficialAnswer {
-  const {answer,durationMs,revisits,answerChanges,usedOriginalImage,answeredAt}=draft;
-  return {answer,durationMs,revisits,answerChanges,usedOriginalImage,answeredAt};
+  const {answer,durationMs,revisits,answerChanges,usedOriginalImage,answeredAt,confidence}=draft;
+  return {answer,durationMs,revisits,answerChanges,usedOriginalImage,answeredAt,...(confidence?{confidence}:{})};
 }

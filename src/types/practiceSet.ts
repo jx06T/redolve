@@ -6,3 +6,4 @@ export type SetEntry = {id:string;questionId:string;revisionId:string|null;origi
 export type PracticeSet = {id:string;subjectId:string;title:string;settings:SetSettings;version:number;createdAt:string;updatedAt:string;questions:SetEntry[]};
 export type PracticeSetSummary=Omit<PracticeSet,'questions'>&{questionCount:number;lastCompletedAt:string|null};
 export type SetRun = {id:string;setId:string;startedAt:string;completedAt:string|null;history?:RunHistoryState;responses?:{id:string;entryId:string;answer:LearningAnswer;result:'correct'|'incorrect'|'skipped';gradingMethod:'automatic'|'self'|null;durationMs:number;revisits:number;answerChanges:number;answeredAt:string;weaknessIds:string[]}[];summary?:{correct:number;incorrect:number;skipped:number;durationMs:number}};
+export type SetRunComparison = { previous: Pick<SetRun,'id'|'completedAt'|'summary'|'responses'> | null };

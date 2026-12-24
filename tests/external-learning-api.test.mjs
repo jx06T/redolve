@@ -116,6 +116,7 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     const prefix=reader.slice(0,16);await json('/api/keys/'+prefix,session,'DELETE');await json(v+'/questions',reader,'GET',undefined,401);
 
     assert.deepEqual(practiceSchemaStatus(()=>[master],'worker/migrations/0024_practice_run_history.sql').missing,[]);
+    assert.deepEqual(practiceSchemaStatus(()=>[master],'worker/migrations/0025_practice_run_phases.sql').missing,[]);
     const deleter=await key('delete'),deletePrefix=deleter.slice(0,16);
     assert.equal((await json('/api/keys',session)).keys.find(k=>k.key_prefix===deletePrefix).access,'delete');
     assert.equal((await json(v+'/me',writer,'DELETE',undefined,403)).error.code,'DELETE_FORBIDDEN');
@@ -132,7 +133,7 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     await json(journal+'/history',bobSession,'GET',undefined,404);
     await json(journal+'/history',deleter,'GET',undefined,401);
     const entryId=sheet.questions[1].id, entryPath=journal+'/entries/'+entryId;
-    const onTime={answer:{kind:'choice',optionIds:['B']}, durationMs:300000, revisits:1, answerChanges:1, usedOriginalImage:false, answeredAt:at};
+    const onTime={answer:{kind:'choice',optionIds:['B']}, durationMs:300000, revisits:1, answerChanges:1, usedOriginalImage:false, answeredAt:at,confidence:'certain'};
     const event={eventId:'event-1',entryId,deviceSession:'device-1',sequence:1,kind:'answer',occurredAt:at,progress:onTime};
     const answer={id:'journal-answer',runId:'journal-1',entryId,answer:{kind:'choice',optionIds:['A']},answeredAt:at};
     await json(base+'/attempts',session,'POST',answer,409);
@@ -182,5 +183,41 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     const timedLock=await json(timed+'/phase-transitions',session,'POST',{action:'lock',entries:{[entryId]:{...official,answer:answer.answer}}});
     assert.deepEqual(timedLock.entries[entryId].answer,{kind:'choice',optionIds:['B']});
     assert.equal(timedLock.lockedAt,'2000-01-01T00:00:00.000Z');
+    const startExtension=await json(timed+'/phase-transitions',session,'POST',{action:'startExtension'});
+    const repeated=await json(timed+'/phase-transitions',session,'POST',{action:'startExtension'});
+    assert.equal(repeated.extensionStartedAt,startExtension.extensionStartedAt);
+    assert.equal((await json(timed+'/sheet',session)).questions[1].content.correctAnswer,null);
+    await json(timed+'/phase-details',session,'GET',undefined,409);
+    await json(timed+'/phase-transitions',session,'POST',{action:'reveal'},409);
+    const phasePath=timed+'/entries/'+entryId;
+    await json(phasePath+'/snapshots/review-before-reveal',session,'PUT',{...snapshot,phase:'review',reason:'manual'},409);
+    await json(phasePath+'/snapshots/extension-draft',session,'PUT',{...snapshot,phase:'extension'});
+    const extended={...onTime,answer:answer.answer,durationMs:1000};
+    await json(timed+'/phase-transitions',session,'POST',{action:'endExtension',entries:{[entryId]:extended}});
+    await json(timed+'/phase-transitions',session,'POST',{action:'reveal'});
+    await json(timed+'/phase-transitions',session,'POST',{action:'startExtension'},409);
+    const extensionResult=await json(timed+'/phase-details',session);
+    assert.equal(extensionResult.extension[0].result,'correct');
+    assert.equal(extensionResult.extension[0].durationMs,1000);
+    assert.equal(extensionResult.confidence[entryId],'certain');
+    const officialAfterExtension=await json(base+'/attempts',session,'POST',{...answer,id:'timed-official',runId:'timed-journal'});
+    assert.equal(officialAfterExtension.responses[0].result,'incorrect');
+    assert.equal(officialAfterExtension.responses[0].durationMs,300000);
+    await json(phasePath+'/snapshots/review-after-reveal',session,'PUT',{...snapshot,phase:'review',reason:'manual'});
+    const reviewSnapshots=await json(phasePath+'/snapshots?phase=review',session);
+    assert.deepEqual(reviewSnapshots.items.map(s=>[s.snapshotId,s.phase]),[['review-after-reveal','review']]);
+    assert.deepEqual((await json(phasePath+'/snapshots?phase=extension',session)).items.map(s=>s.snapshotId),['extension-draft']);
+    assert.deepEqual((await json(phasePath+'/snapshots',session)).items,[]);
+    const cause=await json(phasePath+'/review',session,'PUT',{cause:'讀錯條件'},200,{'If-None-Match':'*'});
+    assert.equal(cause.reflection,null);
+    assert.equal(cause.cause,'讀錯條件');
+    const updatedCause=await json(phasePath+'/review',session,'PUT',{cause:'混淆兩個條件'},200,{'If-Match':'"1"'});
+    assert.equal(updatedCause.cause,'混淆兩個條件');
+    await json(phasePath+'/review',session,'PUT',{cause:'過期的原因'},412,{'If-Match':'"1"'});
+    assert.equal((await json(phasePath+'/review',session)).cause,'混淆兩個條件');
+    await json(base+'/attempts',session,'POST',{id:'timed-blank',runId:'timed-journal',entryId:sheet.questions[0].id,skipped:true});
+    await json(timed+'/complete',session,'POST');
+    const compared=await json(timed+'/comparison',session);
+    assert.equal(compared.previous.summary.correct,2);
   }finally{await mf.dispose();}
 });

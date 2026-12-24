@@ -11,8 +11,8 @@ import { weaknessTrends } from '../services/weaknessTrends';
 import { createWeakness, listWeaknesses } from '../services/weaknesses';
 import { authorizedImage } from '../services/authorizedImage';
 import { correctionImage } from '../services/externalCorrectionImage';
-import { completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getPracticeSetDetail, getRunSheet, getTextQuestion, listPracticeSetRuns, listPracticeSets, listTextQuestions, practiceRun, practiceSheet, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
-import { appendRunEvents, listRunHistory, lockRunHistory, readRunEvents, readRunInk, revealRunHistory, runReview, runSnapshots, saveRunSnapshot } from '../services/practiceRunHistory';
+import { comparePracticeRun, completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getPracticeSetDetail, getRunSheet, getTextQuestion, listPracticeSetRuns, listPracticeSets, listTextQuestions, practiceRun, practiceSheet, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
+import { appendRunEvents, endRunExtension, gradeRunExtension, listRunHistory, lockRunHistory, readRunEvents, readRunInk, revealedRunDetails, revealRunHistory, runReview, runSnapshots, saveRunSnapshot, startRunExtension } from '../services/practiceRunHistory';
 import { importReport, listReports, readExternalReport } from '../services/externalReports';
 import { AIProviderError } from '../services/ai/providerError';
 import { externalOpenApi } from '../services/externalOpenApi';
@@ -188,9 +188,13 @@ const historyArgs = (c:C) => [c.env.DB, uid(c), c.req.param('id')!, c.req.param(
 practiceSetAppRouter.use(journal+'/*',async(c,next)=>{ c.header('Cache-Control','private, no-store'); await next(); });
 practiceSetAppRouter.get(journal+'/sheet',async c=>c.json(await getRunSheet(...historyArgs(c))));
 practiceSetAppRouter.get(journal+'/history',async c=>c.json(await listRunHistory(...historyArgs(c))));
+practiceSetAppRouter.get(journal+'/phase-details',async c=>c.json(await revealedRunDetails(...historyArgs(c))));
+practiceSetAppRouter.get(journal+'/comparison',async c=>c.json(await comparePracticeRun(...historyArgs(c))));
 practiceSetAppRouter.post(journal+'/phase-transitions',async c=>{
   const data=await body(c);
   if(data.action==='lock')return c.json(await lockRunHistory(...historyArgs(c),data));
+  if(data.action==='startExtension')return c.json(await startRunExtension(...historyArgs(c)));
+  if(data.action==='endExtension')return c.json(await endRunExtension(...historyArgs(c),data));
   if(data.action!=='reveal')invalid('未知的作答階段');
   await revealRunHistory(...historyArgs(c));
   return c.json(await getRunSheet(...historyArgs(c)));
@@ -200,6 +204,8 @@ practiceSetAppRouter.get(journal+'/events',async c=>{
   return c.json(await readRunEvents(...historyArgs(c),c.req.query('entryId'),c.req.query()));
 });
 const journalEntry=journal+'/entries/:entryId';
+practiceSetAppRouter.put(journalEntry+'/extension-grade',async c=>
+  c.json(await gradeRunExtension(...historyArgs(c),c.req.param('entryId')!,await body(c))));
 practiceSetAppRouter.get(journalEntry+'/snapshots',async c=>c.json(await runSnapshots(...historyArgs(c),c.req.param('entryId')!,c.req.query())));
 practiceSetAppRouter.put(journalEntry+'/snapshots/:snapshotId',async c=>c.json(await saveRunSnapshot(...historyArgs(c),c.req.param('entryId')!,c.req.param('snapshotId')!,await body(c))));
 practiceSetAppRouter.get(journalEntry+'/assets/:assetId',async c=>{
@@ -215,8 +221,11 @@ for(const path of [journal+'/review', journalEntry+'/review']){
     const match=c.req.header('If-Match'), first=c.req.header('If-None-Match');
     const version=first==='*'&&!match&&c.req.method==='PUT'?0:!first&&match&&/^"[1-9]\d*"$/.test(match)?Number(match.slice(1,-1)):null;
     if(version===null)return c.json({error:{code:'PRECONDITION_REQUIRED', message:'請提供檢討版本'}},428);
-    const reflection=c.req.method==='DELETE'?null:text((await body(c)).reflection,16_000,'reflection');
-    const review=await runReview(...historyArgs(c),c.req.param('entryId'),{version,reflection});
+    const removing=c.req.method==='DELETE', data=removing?{}:await body(c);
+    const reflection=removing?null:text(data.reflection,16_000,'reflection',true);
+    const cause=removing?null:data.cause===undefined?undefined:text(data.cause,2000,'cause',true);
+    if(!removing&&!reflection&&!cause)invalid('請輸入檢討或卡住的原因');
+    const review=await runReview(...historyArgs(c),c.req.param('entryId'),{version,reflection,cause});
     if(!review)return c.json({error:{code:'STALE_REVIEW', message:'檢討已有新版本，請比對後重試'}},412);
     return c.json(review,200,{ETag:`"${review.version}"`});
   });

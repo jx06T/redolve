@@ -247,6 +247,18 @@ export async function completePracticeSet(db:D1Database,uid:string,setId:string,
   if(!changed.meta.changes&&!result.completedAt)conflict('仍有題目未作答或略過');return result;
 }
 
+export async function comparePracticeRun(db:D1Database,uid:string,setId:string,runId:string) {
+  const run=await db.prepare('SELECT started_at,completed_at FROM practice_set_runs WHERE id=? AND set_id=? AND user_id=?')
+    .bind(runId,setId,uid).first<{started_at:string;completed_at:string|null}>();
+  if(!run)missing('找不到練習紀錄');
+  if(!run.completed_at)conflict('完成核對後可以比較');
+  const previous=await db.prepare(`SELECT id FROM practice_set_runs WHERE user_id=? AND set_id=? AND (started_at,id)<(?,?) AND completed_at IS NOT NULL
+    ORDER BY started_at DESC,id DESC LIMIT 1`).bind(uid,setId,run.started_at,runId).first<{id:string}>();
+  if(!previous)return {previous:null};
+  const record=await practiceRun(db,uid,setId,previous.id);
+  return {previous:{id:record.id,completedAt:record.completedAt,summary:record.summary,responses:record.responses}};
+}
+
 export async function generatePracticeSet(env:Bindings,uid:string,raw:unknown,by:string) {
   const db=env.DB,v=object(raw),id=opId(v.id),subjectId=await subject(db,uid,v.subjectId),count=integer(v.count,1,10,'count');
   const title=text(v.title,160,'title'),difficulty=v.difficulty??'medium',instructions=text(v.instructions,2000,'instructions',true),opts=settings(v.settings);

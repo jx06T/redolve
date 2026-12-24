@@ -6,7 +6,7 @@ try {
   const context=await browser.newContext({viewport:{width:390,height:844},serviceWorkers:'block'});
   const submissions=[],keyRequests=[],errors=[];
   let list=[],set,run,completed;
-  let journalMode=false,lockedEntries;
+  let journalMode=false,lockedEntries,extendedEntries;
   const snapshots=new Map(),events=new Map();
   const question={id:'entry1',questionId:'text:q1',revisionId:null,origin:'ai',weaknessIds:[],tags:['代數'],explanation:'計算結果為五。',imageUrl:null,
     content:{ocrText:'計算 2+3',questionType:'single_choice',options:[{id:'A',label:'A',text:'5'},{id:'B',label:'B',text:'6'}],correctAnswer:{kind:'choice',optionIds:['A']}}};
@@ -24,7 +24,7 @@ try {
       const body=route.request().postDataJSON();assert.equal(body.subjectId,'math');set={id:body.id,subjectId:'math',title:body.title,settings:body.settings,version:1,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),questions:[question,{...question,id:'entry2',questionId:'text:q2',content:{ocrText:'計算 3+4',questionType:'calculation',options:[],correctAnswer:{kind:'text',text:'7'}}}]};
       list=[{...set,questionCount:2,lastCompletedAt:null}];result=set;
     }else if(path.endsWith('/practice-sets'))result={items:list,nextCursor:null};
-    else if(path.endsWith('/runs')&&method==='POST'){const body=route.request().postDataJSON();run={id:body.id,setId:set.id,startedAt:new Date().toISOString(),completedAt:null,...(journalMode?{history:{deadlineAt:null,lockedAt:null,revealedAt:null}}:{})};result=run;}
+    else if(path.endsWith('/runs')&&method==='POST'){const body=route.request().postDataJSON();run={id:body.id,setId:set.id,startedAt:new Date().toISOString(),completedAt:null,...(journalMode?{history:{deadlineAt:new Date(Date.now()+600000).toISOString(),lockedAt:null,revealedAt:null}}:{})};result=run;}
     else if(path.endsWith('/runs')&&method==='GET')result={items:completed?[completed,{id:'unfinished',setId:set.id,startedAt:'2026-11-04T12:00:00.000Z',completedAt:null,summary:{correct:0,incorrect:0,skipped:0,durationMs:0}}]:[],nextCursor:null};
     else if(path.endsWith('/attempts')&&method==='POST'){submissions.push(route.request().postDataJSON());result=run;}
     else if(path.endsWith('/complete')){completed={...run,completedAt:new Date().toISOString(),summary:{correct:2,incorrect:0,skipped:0,durationMs:2000},responses:submissions.map(s=>({...s,result:'correct',gradingMethod:s.selfResult?'self':'automatic'}))};result=completed;}
@@ -32,9 +32,13 @@ try {
     else if(path.endsWith('/sheet'))result={...set,questions:set.questions.map(question=>run.history.revealedAt?question:{...question,explanation:'',tags:[],content:{...question.content,correctAnswer:null}})};
     else if(path.endsWith('/phase-transitions')){
       const body=route.request().postDataJSON();
-      if(body.action==='lock'){run.history.lockedAt=new Date().toISOString();lockedEntries??=body.entries;result={entries:lockedEntries};}
+      if(body.action==='lock'){run.history.lockedAt=new Date().toISOString();lockedEntries??=body.entries;result={...run.history,entries:lockedEntries};}
+      else if(body.action==='startExtension'){run.history.extensionStartedAt=new Date().toISOString();result={...run.history,entries:lockedEntries};}
+      else if(body.action==='endExtension'){run.history.extensionLockedAt=new Date().toISOString();extendedEntries=body.entries;result=run.history;}
       else {assert.ok(run.history.lockedAt);run.history.revealedAt=new Date().toISOString();result=set;}
     }
+    else if(path.endsWith('/phase-details'))result={confidence:{entry1:'certain'},extension:extendedEntries?[{entryId:'entry1',answer:extendedEntries.entry1.answer,durationMs:1500,result:'correct',gradingMethod:'automatic'}]:[],extensionWallMs:extendedEntries?2000:null};
+    else if(path.endsWith('/comparison'))result={previous:null};
     else if(path.endsWith('/events')){
       if(method==='POST')for(const event of route.request().postDataJSON().events)events.set(event.eventId,event);
       result={items:[...events.values()],nextCursor:null};
@@ -45,10 +49,11 @@ try {
       result={snapshotId};
     }
     else if(path.endsWith('/snapshots')){
-      result={items:[...snapshots.values()].reverse().map(({ink,...snapshot})=>snapshot),nextCursor:null};
+      const phase=new URL(route.request().url()).searchParams.get('phase')||'official';
+      result={items:[...snapshots.values()].reverse().filter(s=>(s.phase??'official')===phase).map(({ink,...snapshot})=>snapshot),nextCursor:null};
     }
     else if(path.endsWith('/assets/ink-digest'))result=[...snapshots.values()].find(s=>s.ink?.strokes.length).ink;
-    else if(path.endsWith('/review'))result=method==='PUT'?{reflection:route.request().postDataJSON().reflection,version:1}:{reflection:null,version:0};
+    else if(path.endsWith('/review'))result=method==='PUT'?{...route.request().postDataJSON(),version:1}:{reflection:null,cause:null,version:0};
     else if(set&&path.endsWith(`/practice-sets/${set.id}`))result=set;
     await route.fulfill({json:result});
   });
@@ -91,6 +96,7 @@ try {
   assert.equal((await firstJournalRequest).postDataJSON().historyVersion,1);
   await page.getByText('計算 2+3',{exact:true}).waitFor();
   await page.getByRole('radio',{name:'B 6'}).check();
+  await page.getByRole('button',{name:'有把握',exact:true}).click();
   const canvas=page.locator('[data-practice-scratchpad] canvas');
   await canvas.scrollIntoViewIfNeeded();
   const box=await canvas.boundingBox();
@@ -104,9 +110,19 @@ try {
   await page.getByRole('radio',{name:'B 6'}).waitFor();
   assert.ok(await page.getByRole('radio',{name:'B 6'}).isChecked());
   assert.equal(await page.getByText('正解',{exact:false}).count(),0);
-  await page.getByRole('button',{name:'交卷並核對'}).click();
+  assert.equal(await page.getByRole('button',{name:'有把握',exact:true}).getAttribute('aria-pressed'),'true');
+  await page.getByRole('button',{name:'結束正式作答'}).click();
+  await page.getByRole('button',{name:'不看答案，繼續作答'}).click();
+  await page.getByText(/延長作答 · 第/).waitFor();
+  assert.equal(await page.getByText('正解',{exact:false}).count(),0);
+  await page.getByRole('button',{name:'上一題',exact:true}).click();
+  assert.ok(await page.getByRole('radio',{name:'B 6'}).isChecked());
+  await page.getByRole('radio',{name:'A 5'}).check();
+  await page.getByRole('button',{name:'結束延長'}).click();
   await page.getByText('正解',{exact:false}).waitFor();
   assert.deepEqual(lockedEntries.entry1.answer,{kind:'choice',optionIds:['B']});
+  assert.deepEqual(extendedEntries.entry1.answer,{kind:'choice',optionIds:['A']});
+  assert.ok(await page.getByRole('radio',{name:'B 6'}).isChecked());
   await page.getByRole('button',{name:'確認提交'}).click();
   await page.getByRole('heading',{name:'練習完成'}).waitFor();
   await page.waitForFunction(()=>document.body.textContent.includes('練習完成'));
@@ -116,8 +132,23 @@ try {
   await page.locator('details[open] canvas').waitFor();
   await page.getByRole('button',{name:'我的檢討'}).click();
   await page.getByLabel('我的逐題檢討').fill('先算加法，再檢查選項。');
+  await page.getByLabel('為何卡住（選填）').fill('把兩個條件混在一起。');
   await page.getByRole('button',{name:'儲存檢討'}).click();
   await page.getByText('已儲存',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'延長作答',exact:true}).click();
+  await page.getByRole('button',{name:'訂正',exact:true}).click();
+  await page.getByRole('button',{name:'新增訂正快照'}).click();
+  const correctionCanvas=page.locator('[data-practice-scratchpad] canvas');
+  await correctionCanvas.scrollIntoViewIfNeeded();
+  const correctionBox=await correctionCanvas.boundingBox();
+  await page.mouse.move(correctionBox.x+20,correctionBox.y+30);
+  await page.mouse.down();
+  await page.mouse.move(correctionBox.x+100,correctionBox.y+100,{steps:8});
+  await page.mouse.up();
+  await page.getByRole('button',{name:'保存訂正快照'}).click();
+  await page.getByRole('button',{name:/手動保存/}).waitFor();
+  await page.getByRole('button',{name:'配速與跨次比較'}).click();
+  await page.getByText('這是此題組第一次完成的作答。').waitFor();
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   await page.goto('http://127.0.0.1:4183/settings#profile',{waitUntil:'networkidle'});
   await page.getByRole('heading',{name:'API Key 管理'}).waitFor();

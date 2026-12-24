@@ -1,12 +1,14 @@
 import type { DrawData } from '../../src/types';
-import type { OfficialAnswer, RunEvent, RunHistoryState, RunReview, RunSnapshot } from '../../src/types/practiceRunHistory';
+import type { ExtensionAnswer, OfficialAnswer, RevealedRunDetails, RunEvent, RunHistoryState, RunPhase, RunReview, RunSnapshot } from '../../src/types/practiceRunHistory';
+import type { LearningContent } from '../../src/types/learning';
+import { gradePractice } from '../../src/types/practice';
 import { conflict, integer, invalid, missing, object, page, paged, text, timeCursor, timeKey } from './externalLearning';
 import { digest } from './practice';
 
-type HistoryRow = RunHistoryState & { officialJson: string | null };
+type HistoryRow = RunHistoryState & { officialJson: string | null; extensionJson: string | null };
 const maxTime = 86_400_000;
-const eventKinds = ['enter', 'leave', 'firstStroke', 'answer', 'background', 'foreground'];
-const snapshotReasons = ['time', 'leave', 'clear', 'erase', 'submit', 'timeout'];
+const eventKinds = ['enter', 'leave', 'firstStroke', 'answer', 'background', 'foreground','confidence'];
+const snapshotReasons = ['time', 'leave', 'clear', 'erase', 'submit', 'timeout', 'manual'];
 export const historyId = (value: unknown) => {
   if (typeof value !== 'string' || !/^[\w-]{1,80}$/.test(value)) invalid('歷程 ID 格式不正確');
   return value;
@@ -34,18 +36,23 @@ function readProgress(raw: unknown): OfficialAnswer {
       answer = optionIds.length ? {kind:'choice', optionIds} : null;
     } else invalid('答案格式不正確');
   }
+  if (v.confidence != null && v.confidence!=='certain' && v.confidence!=='unsure' && v.confidence!=='guess') invalid('信心標記不正確');
   return { answer, durationMs: integer(v.durationMs, 0, maxTime, 'durationMs'),
     revisits: integer(v.revisits, 0, 10000, 'revisits'), answerChanges: integer(v.answerChanges, 0, 10000, 'answerChanges'),
-    usedOriginalImage: v.usedOriginalImage === true, answeredAt: v.answeredAt == null ? null : date(v.answeredAt) };
+    usedOriginalImage: v.usedOriginalImage === true, answeredAt: v.answeredAt == null ? null : date(v.answeredAt),
+    ...(v.confidence ? {confidence:v.confidence} : {}) };
 }
 
 export async function getRunHistory(db: D1Database, uid: string, setId: string, runId: string) {
-  return db.prepare(`SELECT h.deadline_at deadlineAt,h.locked_at lockedAt,h.revealed_at revealedAt,h.official_json officialJson
+  return db.prepare(`SELECT h.deadline_at deadlineAt,h.locked_at lockedAt,h.revealed_at revealedAt,h.official_json officialJson,
+    x.started_at extensionStartedAt,x.locked_at extensionLockedAt,x.answers_json extensionJson
     FROM practice_run_history h JOIN practice_set_runs r ON r.id=h.run_id
+    LEFT JOIN practice_run_extensions x ON x.run_id=h.run_id
     WHERE r.id=? AND r.set_id=? AND r.user_id=?`).bind(runId, setId, uid).first<HistoryRow>();
 }
 export function publicHistory(row: HistoryRow): RunHistoryState {
-  return {deadlineAt: row.deadlineAt, lockedAt: row.lockedAt, revealedAt: row.revealedAt};
+  return {deadlineAt: row.deadlineAt, lockedAt: row.lockedAt, revealedAt: row.revealedAt,
+    extensionStartedAt:row.extensionStartedAt,extensionLockedAt:row.extensionLockedAt};
 }
 async function requireHistory(db: D1Database, uid: string, setId: string, runId: string, entryId?: string) {
   const row = await getRunHistory(db, uid, setId, runId);
@@ -55,16 +62,18 @@ async function requireHistory(db: D1Database, uid: string, setId: string, runId:
 }
 
 export async function appendRunEvents(db: D1Database, uid: string, setId: string, runId: string, raw: unknown) {
-  await requireHistory(db, uid, setId, runId);
+  const history=await requireHistory(db, uid, setId, runId);
   const {events} = object(raw);
   if (!Array.isArray(events) || !events.length || events.length > 25) invalid('每批需包含 1 至 25 個事件');
   const now = new Date().toISOString();
   const normalized = events.map(rawEvent => {
     const v = object(rawEvent), kind = text(v.kind, 20, 'kind');
     if (!eventKinds.includes(kind)) invalid('未知作答事件');
+    if (v.phase !== undefined && v.phase !== 'extension') invalid('未知作答階段');
+    if (v.phase === 'extension' && !history.extensionStartedAt) conflict('尚未開始延長作答');
     return {eventId: historyId(v.eventId), entryId: historyId(v.entryId), deviceSession: historyId(v.deviceSession),
       sequence: integer(v.sequence, 0, Number.MAX_SAFE_INTEGER, 'sequence'), occurredAt: date(v.occurredAt),
-      kind: kind as RunEvent['kind'], progress: readProgress(v.progress)};
+      kind: kind as RunEvent['kind'], progress: readProgress(v.progress), ...(v.phase ? {phase:v.phase} : {})};
   });
   const writes = await db.batch(normalized.map(event => db.prepare(`INSERT INTO practice_run_events
     (run_id,entry_id,event_id,device_session,sequence,received_at,event_json)
@@ -81,57 +90,129 @@ export async function appendRunEvents(db: D1Database, uid: string, setId: string
   return {accepted: normalized.map(e => e.eventId)};
 }
 
-export async function lockRunHistory(db: D1Database, uid: string, setId: string, runId: string, raw: unknown) {
-  let row = await requireHistory(db, uid, setId, runId);
-  const now = new Date().toISOString();
-  if (!row.lockedAt) {
-    const entries = object(object(raw).entries);
-    const questions = (await db.prepare(`WITH pinned AS (
+async function readFinalEntries(db:D1Database,setId:string,runId:string,raw:unknown,deadline?:string) {
+  const entries = object(object(raw).entries);
+  const questions = (await db.prepare(`WITH pinned AS (
       SELECT e.id,COALESCE(r.content_json,t.content_json) content FROM practice_set_questions e
       LEFT JOIN learning_question_revisions r ON r.id=e.revision_id LEFT JOIN text_practice_questions t ON t.id=e.text_question_id WHERE e.set_id=?
     ) SELECT id,json_extract(content,'$.questionType') kind,json_extract(content,'$.correctAnswer.kind') keyKind,
       (SELECT json_group_array(json_extract(value,'$.id')) FROM json_each(content,'$.options')) optionIds FROM pinned`)
       .bind(setId).all<{id:string;kind:string;keyKind:string|null;optionIds:string}>()).results;
-    const contents = new Map(questions.map(row=>[row.id,{kind:row.kind,keyKind:row.keyKind,optionIds:new Set(JSON.parse(row.optionIds) as string[])}]));
-    if (Object.keys(entries).some(id => !contents.has(id))) invalid('凍結的題目不屬於本輪');
-    const validAnswer=(id:string,answer:OfficialAnswer['answer'])=>{
-      if(!answer)return true;
-      const question=contents.get(id);
-      if(!question)return false;
-      if(answer.kind==='choice')return answer.optionIds.every(option=>question.optionIds.has(option))&&
-        (question.kind!=='single_choice'||answer.optionIds.length===1);
-      return !['single_choice','multiple_choice'].includes(question.kind)||question.keyKind!=='choice';
-    };
-    const official: Record<string, OfficialAnswer> = Object.create(null);
-    if (row.deadlineAt && now >= row.deadlineAt) {
-      const received = (await db.prepare(`SELECT entry_id,event_json FROM (
-        SELECT entry_id,event_json,row_number() OVER (PARTITION BY entry_id ORDER BY received_at DESC,rowid DESC) position
-        FROM practice_run_events WHERE run_id=? AND received_at<?) WHERE position=1`)
-        .bind(runId, row.deadlineAt).all<{entry_id:string;event_json:string}>()).results;
-      for (const event of received) {
-        const progress=(JSON.parse(event.event_json) as RunEvent).progress;
-        if(validAnswer(event.entry_id,progress.answer))official[event.entry_id]=progress;
-      }
-    } else {
-      for (const [id, input] of Object.entries(entries)) {
-        const v = object(input), progress = readProgress(v);
-        if(!validAnswer(id,progress.answer))invalid('答案包含此題沒有的選項');
-        official[id] = v.finalSnapshotId === undefined ? progress : {...progress, finalSnapshotId: historyId(v.finalSnapshotId),
-          finalInkDigest: v.finalInkDigest === null ? null : checksum(v.finalInkDigest)};
-      }
+  const contents = new Map(questions.map(row=>[row.id,{kind:row.kind,keyKind:row.keyKind,optionIds:new Set(JSON.parse(row.optionIds) as string[])}]));
+  if (Object.keys(entries).some(id => !contents.has(id))) invalid('凍結的題目不屬於本輪');
+  const validAnswer=(id:string,answer:OfficialAnswer['answer'])=>{
+    if(!answer)return true;
+    const question=contents.get(id);
+    if(!question)return false;
+    if(answer.kind==='choice')return answer.optionIds.every(option=>question.optionIds.has(option))&&
+      (question.kind!=='single_choice'||answer.optionIds.length===1);
+    return !['single_choice','multiple_choice'].includes(question.kind)||question.keyKind!=='choice';
+  };
+  const frozen: Record<string, OfficialAnswer> = Object.create(null);
+  if (deadline) {
+    const received = (await db.prepare(`SELECT entry_id,event_json FROM (
+      SELECT entry_id,event_json,row_number() OVER (PARTITION BY entry_id ORDER BY received_at DESC,rowid DESC) position
+      FROM practice_run_events WHERE run_id=? AND received_at<? AND json_extract(event_json,'$.phase') IS NULL) WHERE position=1`)
+      .bind(runId, deadline).all<{entry_id:string;event_json:string}>()).results;
+    for (const event of received) {
+      const progress=(JSON.parse(event.event_json) as RunEvent).progress;
+      if(validAnswer(event.entry_id,progress.answer))frozen[event.entry_id]=progress;
     }
-    await db.prepare(`UPDATE practice_run_history SET locked_at=?,official_json=? WHERE run_id=? AND locked_at IS NULL`)
-      .bind(row.deadlineAt && now >= row.deadlineAt ? row.deadlineAt : now, JSON.stringify(official), runId).run();
+  } else {
+    for (const [id, input] of Object.entries(entries)) {
+      const v = object(input), progress = readProgress(v);
+      if(!validAnswer(id,progress.answer))invalid('答案包含此題沒有的選項');
+      frozen[id] = v.finalSnapshotId === undefined ? progress : {...progress, finalSnapshotId: historyId(v.finalSnapshotId),
+        finalInkDigest: v.finalInkDigest === null ? null : checksum(v.finalInkDigest)};
+    }
+  }
+  return frozen;
+}
+function entryAnswers(raw:string|null):Record<string,OfficialAnswer> { return JSON.parse(raw||'{}'); }
+
+export async function lockRunHistory(db:D1Database,uid:string,setId:string,runId:string,raw:unknown) {
+  let row=await requireHistory(db,uid,setId,runId);
+  if(!row.lockedAt){
+    const now=new Date().toISOString();
+    const deadline=row.deadlineAt&&now>=row.deadlineAt?row.deadlineAt:undefined;
+    const official=await readFinalEntries(db,setId,runId,raw,deadline);
+    await db.prepare('UPDATE practice_run_history SET locked_at=?,official_json=? WHERE run_id=? AND locked_at IS NULL')
+      .bind(deadline??now,JSON.stringify(official),runId).run();
     row = await requireHistory(db, uid, setId, runId);
   }
-  return {...publicHistory(row), entries: JSON.parse(row.officialJson || '{}') as Record<string, OfficialAnswer>};
+  return {...publicHistory(row), entries:entryAnswers(row.officialJson)};
+}
+
+export async function startRunExtension(db:D1Database,uid:string,setId:string,runId:string){
+  const history=await requireHistory(db,uid,setId,runId);
+  if(!history.deadlineAt || !history.lockedAt || history.revealedAt || history.extensionLockedAt) conflict('這一輪目前無法延長作答');
+  await db.prepare(`INSERT OR IGNORE INTO practice_run_extensions(run_id,started_at)
+    SELECT run_id,? FROM practice_run_history WHERE run_id=? AND locked_at IS NOT NULL AND revealed_at IS NULL AND deadline_at IS NOT NULL`)
+    .bind(new Date().toISOString(),runId).run();
+  const row=await requireHistory(db,uid,setId,runId);
+  if(!row.extensionStartedAt || row.extensionLockedAt || row.revealedAt) conflict('這一輪目前無法延長作答');
+  return {...publicHistory(row),entries:entryAnswers(row.officialJson)};
+}
+
+export async function endRunExtension(db:D1Database,uid:string,setId:string,runId:string,raw:unknown){
+  let row=await requireHistory(db,uid,setId,runId);
+  if(!row.extensionStartedAt)conflict('這一輪尚未開始延長作答');
+  if(!row.extensionLockedAt){
+    const entries=await readFinalEntries(db,setId,runId,raw);
+    await db.prepare('UPDATE practice_run_extensions SET locked_at=?,answers_json=? WHERE run_id=? AND locked_at IS NULL')
+      .bind(new Date().toISOString(),JSON.stringify(entries),runId).run();
+    row=await requireHistory(db,uid,setId,runId);
+  }
+  return publicHistory(row);
 }
 
 export async function revealRunHistory(db: D1Database, uid: string, setId: string, runId: string) {
   const row = await requireHistory(db, uid, setId, runId);
   if (!row.lockedAt) conflict('需要先鎖定正式答案');
-  await db.prepare('UPDATE practice_run_history SET revealed_at=? WHERE run_id=? AND revealed_at IS NULL')
+  await db.prepare(`UPDATE practice_run_history SET revealed_at=? WHERE run_id=? AND revealed_at IS NULL AND
+    NOT EXISTS(SELECT 1 FROM practice_run_extensions WHERE run_id=practice_run_history.run_id AND locked_at IS NULL)`)
     .bind(new Date().toISOString(), runId).run();
+  if(!(await requireHistory(db,uid,setId,runId)).revealedAt)conflict('請先結束延長作答');
+}
+
+async function pinnedContents(db:D1Database,setId:string) {
+  const rows=(await db.prepare(`SELECT e.id,COALESCE(r.content_json,t.content_json) content FROM practice_set_questions e
+    LEFT JOIN learning_question_revisions r ON r.id=e.revision_id LEFT JOIN text_practice_questions t ON t.id=e.text_question_id
+    WHERE e.set_id=? ORDER BY e.position`).bind(setId).all<{id:string;content:string}>()).results;
+  return rows.map(row=>({id:row.id,content:JSON.parse(row.content) as LearningContent}));
+}
+const canAutoGrade=(content:LearningContent)=>['single_choice','multiple_choice'].includes(content.questionType)&&content.correctAnswer?.kind==='choice';
+
+export async function revealedRunDetails(db:D1Database,uid:string,setId:string,runId:string):Promise<RevealedRunDetails>{
+  const history=await requireHistory(db,uid,setId,runId);
+  if(!history.revealedAt)conflict('揭示答案後可查看作答結果');
+  const confidence:RevealedRunDetails['confidence']={};
+  for(const [id,entry] of Object.entries(entryAnswers(history.officialJson)))if(entry.confidence)confidence[id]=entry.confidence;
+  if(!history.extensionLockedAt||!history.extensionStartedAt)return {confidence,extension:[],extensionWallMs:null};
+  const stage=await db.prepare('SELECT self_results_json FROM practice_run_extensions WHERE run_id=?').bind(runId).first<{self_results_json:string|null}>();
+  const self:Record<string,'correct'|'incorrect'>=JSON.parse(stage?.self_results_json||'{}');
+  const entries=entryAnswers(history.extensionJson), questions=await pinnedContents(db,setId);
+  const extension=questions.flatMap(({id,content}):ExtensionAnswer[]=>{
+    const entry=entries[id];
+    if(!entry)return [];
+    const automatic=canAutoGrade(content);
+    const answer=entry.answer;
+    const grade=automatic&&answer?gradePractice(content,answer):null;
+    return [{entryId:id,answer,durationMs:entry.durationMs,result:grade?.result??self[id]??(answer||entry.finalInkDigest?'ungraded':'blank'),
+      gradingMethod:grade?'automatic':self[id]?'self':null}];
+  });
+  return {confidence,extension,extensionWallMs:Date.parse(history.extensionLockedAt)-Date.parse(history.extensionStartedAt)};
+}
+export async function gradeRunExtension(db:D1Database,uid:string,setId:string,runId:string,entryId:string,raw:unknown){
+  const history=await requireHistory(db,uid,setId,runId,entryId);
+  if(!history.revealedAt||!history.extensionLockedAt||!entryAnswers(history.extensionJson)[entryId])conflict('沒有可自評的延長作答');
+  const question=(await pinnedContents(db,setId)).find(q=>q.id===entryId);
+  if(!question||canAutoGrade(question.content))invalid('此題使用自動判分');
+  const {result}=object(raw);
+  if(result!=='correct'&&result!=='incorrect')invalid('請選擇答對或答錯');
+  await db.prepare(`UPDATE practice_run_extensions SET self_results_json=json_set(COALESCE(self_results_json,'{}'),?,?) WHERE run_id=?`)
+    .bind(`$."${entryId}"`,result,runId).run();
+  return revealedRunDetails(db,uid,setId,runId);
 }
 
 function inkData(value: unknown): DrawData {
@@ -159,11 +240,27 @@ export async function saveRunSnapshot(db: D1Database, uid: string, setId: string
   historyId(snapshotId);
   const v = object(raw), activeMs = integer(v.activeMs, 0, maxTime, 'activeMs'), capturedAt = date(v.capturedAt), reason = text(v.reason, 12, 'reason');
   if (!snapshotReasons.includes(reason)) invalid('未知留存原因');
+  const phase = snapshotPhase(v.phase);
+  if(phase==='extension'&&!row.extensionStartedAt)conflict('尚未開始延長作答');
+  if(phase==='review'&&!row.revealedAt)conflict('揭示答案後才能加入訂正稿');
   const ink = v.ink == null ? null : inkData(v.ink), inkJson = ink ? JSON.stringify(ink) : null, key = ink ? await digest(ink) : v.digest == null ? null : checksum(v.digest);
   const now = new Date().toISOString();
-  const official = row.officialJson ? JSON.parse(row.officialJson)[entryId] as OfficialAnswer | undefined : undefined;
-  const committed = official?.finalSnapshotId === snapshotId && official?.finalInkDigest === key && official.durationMs === activeMs && reason === 'submit';
+  const frozen=entryAnswers(phase==='extension'?row.extensionJson:row.officialJson)[entryId];
+  const committed = frozen?.finalSnapshotId === snapshotId && frozen?.finalInkDigest === key && frozen.durationMs === activeMs && reason === 'submit';
   const writes = inkJson ? [db.prepare('INSERT OR IGNORE INTO practice_run_ink(run_id,entry_id,digest,ink_json) VALUES(?,?,?,?)').bind(runId, entryId, key, inkJson)] : [];
+  if(phase!=='official'){
+    writes.push(db.prepare(`INSERT OR IGNORE INTO practice_run_phase_snapshots
+      (run_id,entry_id,phase,snapshot_id,digest,active_ms,captured_at,reason,verified)
+      SELECT ?,?,?,?,?,?,?,?,CASE WHEN ? OR (?='extension' AND EXISTS(
+        SELECT 1 FROM practice_run_extensions WHERE run_id=? AND locked_at IS NULL)) THEN 1 ELSE 0 END
+      WHERE ? IS NULL OR EXISTS(SELECT 1 FROM practice_run_ink WHERE run_id=? AND entry_id=? AND digest=?)`)
+      .bind(runId,entryId,phase,snapshotId,key,activeMs,capturedAt,reason,committed||phase==='review'?1:0,phase,runId,key,runId,entryId,key));
+    await db.batch(writes);
+    const stored=await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
+      FROM practice_run_phase_snapshots WHERE run_id=? AND entry_id=? AND phase=? AND snapshot_id=?`)
+      .bind(runId,entryId,phase,snapshotId).first<RunSnapshot>();
+    return checkSnapshot(stored,key,activeMs,capturedAt,reason,snapshotId);
+  }
   writes.push(db.prepare(`INSERT OR IGNORE INTO practice_run_snapshots
     (run_id,entry_id,snapshot_id,digest,active_ms,captured_at,received_at,reason,verified)
     SELECT run_id,?,?,?,?,?,?,?,CASE WHEN ? OR (locked_at IS NULL AND (deadline_at IS NULL OR ?<deadline_at)) THEN 1 ELSE 0 END
@@ -173,28 +270,51 @@ export async function saveRunSnapshot(db: D1Database, uid: string, setId: string
   await db.batch(writes);
   const snapshot = await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
     FROM practice_run_snapshots WHERE run_id=? AND entry_id=? AND snapshot_id=?`).bind(runId, entryId, snapshotId).first<RunSnapshot>();
+  return checkSnapshot(snapshot,key,activeMs,capturedAt,reason,snapshotId);
+}
+
+function checkSnapshot(snapshot:RunSnapshot|null,key:string|null,activeMs:number,capturedAt:string,reason:string,snapshotId:string) {
   if (!snapshot) missing('需要先上傳筆跡');
   if (snapshot.digest !== key || snapshot.activeMs !== activeMs || snapshot.capturedAt !== capturedAt || snapshot.reason !== reason) conflict('草稿快照 ID 已使用');
-  return {snapshotId, digest: key};
+  return {snapshotId,digest:key};
+}
+function snapshotPhase(value:unknown):RunPhase {
+  if(value===undefined||value==='official')return 'official';
+  if(value==='extension'||value==='review')return value;
+  invalid('未知草稿階段');
 }
 
 export async function listRunHistory(db: D1Database, uid: string, setId: string, runId: string) {
   const history = await requireHistory(db, uid, setId, runId);
-  const items = (await db.prepare(`SELECT e.id entryId, COUNT(s.snapshot_id) snapshots,
-    EXISTS(SELECT 1 FROM practice_run_reviews WHERE run_id=? AND review_key=e.id AND reflection IS NOT NULL) hasReview
-    FROM practice_set_questions e LEFT JOIN practice_run_snapshots s ON s.run_id=? AND s.entry_id=e.id
-    WHERE e.set_id=? GROUP BY e.id ORDER BY e.position`).bind(runId, runId, setId).all()).results;
+  const items = (await db.prepare(`SELECT e.id entryId,
+    (SELECT COUNT(*) FROM practice_run_snapshots s WHERE s.run_id=? AND s.entry_id=e.id) snapshots,
+    (SELECT COUNT(*) FROM practice_run_phase_snapshots s WHERE s.run_id=? AND s.entry_id=e.id AND s.phase='extension') extensionSnapshots,
+    (SELECT COUNT(*) FROM practice_run_phase_snapshots s WHERE s.run_id=? AND s.entry_id=e.id AND s.phase='review') reviewSnapshots,
+    EXISTS(SELECT 1 FROM practice_run_reviews r LEFT JOIN practice_run_review_details d
+      ON d.run_id=r.run_id AND d.review_key=r.review_key
+      WHERE r.run_id=? AND r.review_key=e.id AND (r.reflection IS NOT NULL OR d.cause IS NOT NULL)) hasReview
+    FROM practice_set_questions e WHERE e.set_id=? ORDER BY e.position`).bind(runId,runId,runId,runId,setId).all()).results;
   return {...publicHistory(history), items};
 }
 
 export async function runSnapshots(db: D1Database, uid: string, setId: string, runId: string, entryId: string, query: Record<string,string>) {
   await requireHistory(db, uid, setId, runId, entryId);
+  const phase=snapshotPhase(query.phase);
   const {limit,cursor} = page(query, 100), bound = query.atOrBeforeMs === undefined ? maxTime : integer(Number(query.atOrBeforeMs), 0, maxTime, 'atOrBeforeMs');
+  if(phase==='review'&&query.atOrBeforeMs===undefined){
+    const [at,id]=timeCursor(cursor);
+    const rows=(await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
+      FROM practice_run_phase_snapshots WHERE run_id=? AND entry_id=? AND phase='review' AND (captured_at,snapshot_id)<(?,?)
+      ORDER BY captured_at DESC,snapshot_id DESC LIMIT ?`).bind(runId,entryId,at,id,limit+1).all<RunSnapshot>()).results;
+    return paged(rows.map(row=>({...row,phase})),limit,row=>timeKey(row.capturedAt,row.snapshotId));
+  }
   const [ms,id] = timeCursor(cursor);
   const rows = (await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
-    FROM practice_run_snapshots WHERE run_id=? AND entry_id=? AND active_ms<=? AND (active_ms,snapshot_id)<(?,?)
-    ORDER BY active_ms DESC,snapshot_id DESC LIMIT ?`).bind(runId,entryId,bound,cursor ? integer(Number(ms),0,maxTime,'cursor') : maxTime + 1,id,limit+1).all<RunSnapshot>()).results;
-  return paged(rows,limit,r=>timeKey(String(r.activeMs),r.snapshotId));
+    FROM ${phase==='official'?'practice_run_snapshots':'practice_run_phase_snapshots'} WHERE run_id=? AND entry_id=?
+    ${phase==='official'?'':'AND phase=?'} AND active_ms<=? AND (active_ms,snapshot_id)<(?,?)
+    ORDER BY active_ms DESC,snapshot_id DESC LIMIT ?`)
+    .bind(runId,entryId,...(phase==='official'?[]:[phase]),bound,cursor?integer(Number(ms),0,maxTime,'cursor'):maxTime+1,id,limit+1).all<RunSnapshot>()).results;
+  return paged(rows.map(r=>({...r,phase})),limit,r=>timeKey(String(r.activeMs),r.snapshotId));
 }
 export async function readRunInk(db: D1Database, uid: string, setId: string, runId: string, entryId: string, assetId: string) {
   await requireHistory(db, uid, setId, runId, entryId);
@@ -211,25 +331,42 @@ export async function readRunEvents(db: D1Database, uid: string, setId: string, 
     WHERE run_id=? AND (received_at,rowid)>(?,?) ${entryId?'AND entry_id=?':''} ORDER BY received_at,rowid LIMIT ?`)
     .bind(runId,at,position,...(entryId?[entryId]:[]),limit+1).all<{event_json:string;received_at:string;position:number}>()).results;
   const result = paged(rows,limit,r=>timeKey(r.received_at,String(r.position)));
-  return {...result, items:result.items.map(r=>({...JSON.parse(r.event_json) as RunEvent, receivedAt:r.received_at,
-    verified:!(history.lockedAt&&r.received_at>=history.lockedAt||history.deadlineAt&&r.received_at>=history.deadlineAt)}))};
+  return {...result,items:result.items.map(r=>{
+    const event=JSON.parse(r.event_json) as RunEvent;
+    const cutoff=event.phase==='extension'?history.extensionLockedAt:history.lockedAt??history.deadlineAt;
+    return {...event,receivedAt:r.received_at,verified:!cutoff||r.received_at<cutoff};
+  })};
 }
 
-export async function runReview(db: D1Database, uid: string, setId: string, runId: string, entryId: string | undefined, write?: {version: number; reflection: string | null}) {
+export async function runReview(db: D1Database, uid: string, setId: string, runId: string, entryId: string | undefined, write?: {version: number; reflection: string | null; cause?:string|null}) {
   const history = await requireHistory(db,uid,setId,runId,entryId);
   if (!history.revealedAt) conflict('交卷後可儲存個人檢討');
   const key = entryId || '';
   if (write) {
     const version = integer(write.version,0,Number.MAX_SAFE_INTEGER,'version');
-    const reflection = write.reflection === null ? null : text(write.reflection,16_000,'reflection');
+    const reflection=write.reflection===null?null:text(write.reflection,16_000,'reflection',true)||null;
+    const cause=write.cause==null?null:text(write.cause,2000,'cause',true)||null;
+    if(cause&&!entryId)invalid('卡住原因請填在該題檢討');
     const now = new Date().toISOString();
-    const result = version === 0
-      ? await db.prepare('INSERT OR IGNORE INTO practice_run_reviews(run_id,review_key,entry_id,reflection,version,updated_at) VALUES(?,?,?,?,1,?)')
-        .bind(runId,key,entryId??null,reflection,now).run()
-      : await db.prepare('UPDATE practice_run_reviews SET reflection=?,version=version+1,updated_at=? WHERE run_id=? AND review_key=? AND version=?')
-        .bind(reflection,now,runId,key,version).run();
-    if (!result.meta.changes) return null;
+    if(version===0){
+      const [result]=await db.batch([
+        db.prepare('INSERT OR IGNORE INTO practice_run_reviews(run_id,review_key,entry_id,reflection,version,updated_at) VALUES(?,?,?,?,1,?)')
+          .bind(runId,key,entryId??null,reflection,now),
+        db.prepare(`INSERT OR IGNORE INTO practice_run_review_details(run_id,review_key,cause)
+          SELECT run_id,review_key,? FROM practice_run_reviews WHERE run_id=? AND review_key=? AND changes()=1`).bind(cause,runId,key),
+      ]);
+      if(!result.meta.changes)return null;
+    }else{
+      const updates=[db.prepare('UPDATE practice_run_reviews SET reflection=?,version=version+1,updated_at=? WHERE run_id=? AND review_key=? AND version=?')
+        .bind(reflection,now,runId,key,version)];
+      if(write.cause!==undefined)updates.push(db.prepare(`INSERT INTO practice_run_review_details(run_id,review_key,cause)
+        SELECT run_id,review_key,? FROM practice_run_reviews WHERE run_id=? AND review_key=? AND changes()=1
+        ON CONFLICT(run_id,review_key) DO UPDATE SET cause=excluded.cause`).bind(cause,runId,key));
+      const [result]=await db.batch(updates);
+      if(!result.meta.changes)return null;
+    }
   }
-  return await db.prepare('SELECT reflection,version,updated_at updatedAt FROM practice_run_reviews WHERE run_id=? AND review_key=?').bind(runId,key)
+  return await db.prepare(`SELECT r.reflection,r.version,r.updated_at updatedAt,d.cause FROM practice_run_reviews r
+    LEFT JOIN practice_run_review_details d ON d.run_id=r.run_id AND d.review_key=r.review_key WHERE r.run_id=? AND r.review_key=?`).bind(runId,key)
     .first<RunReview>() ?? {reflection:null,version:0};
 }
