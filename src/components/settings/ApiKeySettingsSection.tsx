@@ -138,7 +138,10 @@ export const ApiKeySettingsSection: React.FC<ApiKeySettingsSectionProps> = ({
             <option value="shortcut">iOS 捷徑</option>
           </select>
         </label>
-        {access !== 'shortcut' && <a className="text-xs underline text-primary" href="/api/v1/openapi.json" target="_blank" rel="noreferrer">OpenAPI 規格</a>}
+        {access !== 'shortcut' && <p className="text-xs leading-relaxed text-text-muted">
+          外部 AI 金鑰可讀取你的題目、作答歷程、手寫草稿與個人檢討。
+          <a className="ml-1 underline text-primary" href="/api/v1/openapi.json" target="_blank" rel="noreferrer">OpenAPI 規格</a>
+        </p>}
         <div className="flex items-center space-x-3">
           <input
             type="text"

@@ -50,9 +50,27 @@ export async function getRunHistory(db: D1Database, uid: string, setId: string, 
     LEFT JOIN practice_run_extensions x ON x.run_id=h.run_id
     WHERE r.id=? AND r.set_id=? AND r.user_id=?`).bind(runId, setId, uid).first<HistoryRow>();
 }
-export function publicHistory(row: HistoryRow): RunHistoryState {
+export function publicHistory(row: RunHistoryState): RunHistoryState {
   return {deadlineAt: row.deadlineAt, lockedAt: row.lockedAt, revealedAt: row.revealedAt,
     extensionStartedAt:row.extensionStartedAt,extensionLockedAt:row.extensionLockedAt};
+}
+// Avoid loading every frozen answer to authorize a directory, timeline or one asset.
+export async function runState(db:D1Database,uid:string,setId:string,runId:string,entryId?:string) {
+  if(entryId!==undefined)historyId(entryId);
+  const row=await db.prepare(`SELECT h.run_id journalId,h.deadline_at deadlineAt,h.locked_at lockedAt,h.revealed_at revealedAt,
+    x.started_at extensionStartedAt,x.locked_at extensionLockedAt
+    FROM practice_set_runs r LEFT JOIN practice_run_history h ON h.run_id=r.id
+    LEFT JOIN practice_run_extensions x ON x.run_id=h.run_id
+    WHERE r.id=? AND r.set_id=? AND r.user_id=?
+    ${entryId?'AND EXISTS (SELECT 1 FROM practice_set_questions e WHERE e.set_id=r.set_id AND e.id=?)':''}`)
+    .bind(runId,setId,uid,...(entryId?[entryId]:[])).first<RunHistoryState & {journalId:string|null}>();
+  if(!row)missing('找不到練習紀錄或題目');
+  return row.journalId?publicHistory(row):null;
+}
+async function requireState(db:D1Database,uid:string,setId:string,runId:string,entryId?:string) {
+  const state=await runState(db,uid,setId,runId,entryId);
+  if(!state)missing('本輪沒有作答歷程');
+  return state;
 }
 async function requireHistory(db: D1Database, uid: string, setId: string, runId: string, entryId?: string) {
   const row = await getRunHistory(db, uid, setId, runId);
@@ -183,6 +201,25 @@ async function pinnedContents(db:D1Database,setId:string) {
 }
 const canAutoGrade=(content:LearningContent)=>['single_choice','multiple_choice'].includes(content.questionType)&&content.correctAnswer?.kind==='choice';
 
+function extensionResult(entryId:string,content:LearningContent,entry:OfficialAnswer,self:'correct'|'incorrect'|null):ExtensionAnswer {
+  const automatic=canAutoGrade(content);
+  const answer=entry.answer;
+  const grade=automatic&&answer?gradePractice(content,answer):null;
+  return {entryId,answer,durationMs:entry.durationMs,result:grade?.result??self??(answer||entry.finalInkDigest?'ungraded':'blank'),
+    gradingMethod:grade?'automatic':self?'self':null};
+}
+
+export async function revealedEntryAnswers(db:D1Database,uid:string,setId:string,runId:string,entryId:string,content:LearningContent) {
+  const key='$."'+historyId(entryId)+'"';
+  const row=await db.prepare(`SELECT json_extract(h.official_json,?) official,json_extract(x.answers_json,?) extended,
+    json_extract(x.self_results_json,?) self FROM practice_set_runs r JOIN practice_run_history h ON h.run_id=r.id
+    LEFT JOIN practice_run_extensions x ON x.run_id=r.id AND x.locked_at IS NOT NULL
+    WHERE r.id=? AND r.set_id=? AND r.user_id=? AND h.revealed_at IS NOT NULL`)
+    .bind(key,key,key,runId,setId,uid).first<{official:string|null;extended:string|null;self:'correct'|'incorrect'|null}>();
+  return {official:row?.official?JSON.parse(row.official) as OfficialAnswer:null,
+    extension:row?.extended?extensionResult(entryId,content,JSON.parse(row.extended),row.self):null};
+}
+
 export async function revealedRunDetails(db:D1Database,uid:string,setId:string,runId:string):Promise<RevealedRunDetails>{
   const history=await requireHistory(db,uid,setId,runId);
   if(!history.revealedAt)conflict('揭示答案後可查看作答結果');
@@ -195,11 +232,7 @@ export async function revealedRunDetails(db:D1Database,uid:string,setId:string,r
   const extension=questions.flatMap(({id,content}):ExtensionAnswer[]=>{
     const entry=entries[id];
     if(!entry)return [];
-    const automatic=canAutoGrade(content);
-    const answer=entry.answer;
-    const grade=automatic&&answer?gradePractice(content,answer):null;
-    return [{entryId:id,answer,durationMs:entry.durationMs,result:grade?.result??self[id]??(answer||entry.finalInkDigest?'ungraded':'blank'),
-      gradingMethod:grade?'automatic':self[id]?'self':null}];
+    return [extensionResult(id,content,entry,self[id]??null)];
   });
   return {confidence,extension,extensionWallMs:Date.parse(history.extensionLockedAt)-Date.parse(history.extensionStartedAt)};
 }
@@ -284,62 +317,105 @@ function snapshotPhase(value:unknown):RunPhase {
   invalid('未知草稿階段');
 }
 
-export async function listRunHistory(db: D1Database, uid: string, setId: string, runId: string) {
-  const history = await requireHistory(db, uid, setId, runId);
-  const items = (await db.prepare(`SELECT e.id entryId,
+export async function listRunHistory(db: D1Database, uid: string, setId: string, runId: string, query:Record<string,string>={}) {
+  const history = await runState(db, uid, setId, runId,query.entryId);
+  const {limit,cursor}=page({...query,limit:query.limit??'100'},100);
+  const [offset]=cursor?timeCursor(cursor):['-1'];
+  const after=integer(Number(offset),-1,100,'cursor');
+  const number=query.questionNumber===undefined?undefined:integer(Number(query.questionNumber),1,100,'questionNumber');
+  if(query.result!==undefined&&!['correct','incorrect','skipped','pending'].includes(query.result))invalid('未知正式作答結果');
+  const filters:string[]=[],values:(number|string)[]=[];
+  if(query.entryId){filters.push('e.id=?');values.push(query.entryId);}
+  if(number){filters.push('e.position=?');values.push(number-1);}
+  if(query.questionId!==undefined){
+    filters.push("COALESCE(e.learning_question_id,'text:'||e.text_question_id)=?");
+    values.push(text(query.questionId,200,'questionId'));
+  }
+  if(query.result){filters.push("COALESCE(p.result,'pending')=?");values.push(query.result);}
+  const rows = (await db.prepare(`SELECT e.id entryId,e.position,e.position+1 questionNumber,COALESCE(e.learning_question_id,'text:'||e.text_question_id) questionId,
+    COALESCE(p.result,'pending') result,p.duration_ms durationMs,
     (SELECT COUNT(*) FROM practice_run_snapshots s WHERE s.run_id=? AND s.entry_id=e.id) snapshots,
     (SELECT COUNT(*) FROM practice_run_phase_snapshots s WHERE s.run_id=? AND s.entry_id=e.id AND s.phase='extension') extensionSnapshots,
     (SELECT COUNT(*) FROM practice_run_phase_snapshots s WHERE s.run_id=? AND s.entry_id=e.id AND s.phase='review') reviewSnapshots,
     EXISTS(SELECT 1 FROM practice_run_reviews r LEFT JOIN practice_run_review_details d
       ON d.run_id=r.run_id AND d.review_key=r.review_key
       WHERE r.run_id=? AND r.review_key=e.id AND (r.reflection IS NOT NULL OR d.cause IS NOT NULL)) hasReview
-    FROM practice_set_questions e WHERE e.set_id=? ORDER BY e.position`).bind(runId,runId,runId,runId,setId).all()).results;
-  return {...publicHistory(history), items};
+    FROM practice_set_questions e LEFT JOIN practice_set_responses p ON p.run_id=? AND p.entry_id=e.id
+    WHERE e.set_id=? AND e.position>? ${filters.length?'AND '+filters.join(' AND '):''} ORDER BY e.position LIMIT ?`)
+    .bind(runId,runId,runId,runId,runId,setId,after,...values,limit+1)
+    .all<{entryId:string;position:number;questionNumber:number;questionId:string;result:string;durationMs:number|null;snapshots:number;extensionSnapshots:number;reviewSnapshots:number;hasReview:number}>()).results;
+  return {...history, historyAvailable:!!history,...paged(rows,limit,row=>timeKey(String(row.position),row.entryId))};
 }
 
 export async function runSnapshots(db: D1Database, uid: string, setId: string, runId: string, entryId: string, query: Record<string,string>) {
-  await requireHistory(db, uid, setId, runId, entryId);
+  await requireState(db, uid, setId, runId, entryId);
   const phase=snapshotPhase(query.phase);
+  if(query.reason!==undefined&&!snapshotReasons.includes(query.reason))invalid('未知留存原因');
+  if(query.verified!==undefined&&!['true','false'].includes(query.verified))invalid('verified 必須為 true 或 false');
+  if(query.hasInk!==undefined&&!['true','false'].includes(query.hasInk))invalid('hasInk 必須為 true 或 false');
+  const filter=[
+    query.reason?'AND reason=?':'',
+    query.verified!==undefined?'AND verified=?':'',
+    query.hasInk===undefined?'':query.hasInk==='true'?'AND digest IS NOT NULL':'AND digest IS NULL',
+  ].join(' ');
+  const params=[...(query.reason?[query.reason]:[]),...(query.verified===undefined?[]:[query.verified==='true'?1:0])];
   const {limit,cursor} = page(query, 100), bound = query.atOrBeforeMs === undefined ? maxTime : integer(Number(query.atOrBeforeMs), 0, maxTime, 'atOrBeforeMs');
   if(phase==='review'&&query.atOrBeforeMs===undefined){
     const [at,id]=timeCursor(cursor);
     const rows=(await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
-      FROM practice_run_phase_snapshots WHERE run_id=? AND entry_id=? AND phase='review' AND (captured_at,snapshot_id)<(?,?)
-      ORDER BY captured_at DESC,snapshot_id DESC LIMIT ?`).bind(runId,entryId,at,id,limit+1).all<RunSnapshot>()).results;
+      FROM practice_run_phase_snapshots WHERE run_id=? AND entry_id=? AND phase='review' AND (captured_at,snapshot_id)<(?,?) ${filter}
+      ORDER BY captured_at DESC,snapshot_id DESC LIMIT ?`).bind(runId,entryId,at,id,...params,limit+1).all<RunSnapshot>()).results;
     return paged(rows.map(row=>({...row,phase})),limit,row=>timeKey(row.capturedAt,row.snapshotId));
   }
   const [ms,id] = timeCursor(cursor);
   const rows = (await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
     FROM ${phase==='official'?'practice_run_snapshots':'practice_run_phase_snapshots'} WHERE run_id=? AND entry_id=?
-    ${phase==='official'?'':'AND phase=?'} AND active_ms<=? AND (active_ms,snapshot_id)<(?,?)
+    ${phase==='official'?'':'AND phase=?'} AND active_ms<=? AND (active_ms,snapshot_id)<(?,?) ${filter}
     ORDER BY active_ms DESC,snapshot_id DESC LIMIT ?`)
-    .bind(runId,entryId,...(phase==='official'?[]:[phase]),bound,cursor?integer(Number(ms),0,maxTime,'cursor'):maxTime+1,id,limit+1).all<RunSnapshot>()).results;
+    .bind(runId,entryId,...(phase==='official'?[]:[phase]),bound,cursor?integer(Number(ms),0,maxTime,'cursor'):maxTime+1,id,...params,limit+1).all<RunSnapshot>()).results;
   return paged(rows.map(r=>({...r,phase})),limit,r=>timeKey(String(r.activeMs),r.snapshotId));
 }
+export async function getRunSnapshot(db:D1Database,uid:string,setId:string,runId:string,entryId:string,snapshotId:string,query:Record<string,string>) {
+  await requireState(db,uid,setId,runId,entryId);
+  const phase=snapshotPhase(query.phase);
+  const row=await db.prepare(`SELECT snapshot_id snapshotId,digest,active_ms activeMs,captured_at capturedAt,reason,verified
+    FROM ${phase==='official'?'practice_run_snapshots':'practice_run_phase_snapshots'} WHERE run_id=? AND entry_id=?
+    ${phase==='official'?'':'AND phase=?'} AND snapshot_id=?`)
+    .bind(runId,entryId,...(phase==='official'?[]:[phase]),historyId(snapshotId)).first<RunSnapshot>();
+  if(!row)missing('找不到此階段的草稿快照');
+  return {...row,phase};
+}
 export async function readRunInk(db: D1Database, uid: string, setId: string, runId: string, entryId: string, assetId: string) {
-  await requireHistory(db, uid, setId, runId, entryId);
-  const row = await db.prepare('SELECT ink_json FROM practice_run_ink WHERE run_id=? AND entry_id=? AND digest=?')
+  await requireState(db, uid, setId, runId, entryId);
+  const row = await db.prepare(`SELECT ink_json FROM practice_run_ink i WHERE run_id=? AND entry_id=? AND digest=?
+    AND (EXISTS(SELECT 1 FROM practice_run_snapshots s WHERE s.run_id=i.run_id AND s.entry_id=i.entry_id AND s.digest=i.digest)
+      OR EXISTS(SELECT 1 FROM practice_run_phase_snapshots s WHERE s.run_id=i.run_id AND s.entry_id=i.entry_id AND s.digest=i.digest))`)
     .bind(runId,entryId,checksum(assetId)).first<{ink_json:string}>();
   if (!row) missing('找不到草稿');
   return row.ink_json;
 }
 export async function readRunEvents(db: D1Database, uid: string, setId: string, runId: string, entryId: string | undefined, query: Record<string,string>) {
-  const history=await requireHistory(db, uid, setId, runId, entryId);
+  const history=await requireState(db, uid, setId, runId, entryId);
   const {limit,cursor} = page(query,100), [at,sequence] = cursor ? timeCursor(cursor) : ['', '0'];
+  if(query.phase!==undefined&&!['official','extension'].includes(query.phase))invalid('事件階段應為 official 或 extension');
+  if(query.kind!==undefined&&!eventKinds.includes(query.kind))invalid('未知作答事件');
   const position=integer(Number(sequence),0,Number.MAX_SAFE_INTEGER,'cursor');
   const rows = (await db.prepare(`SELECT event_json,received_at,rowid position FROM practice_run_events
-    WHERE run_id=? AND (received_at,rowid)>(?,?) ${entryId?'AND entry_id=?':''} ORDER BY received_at,rowid LIMIT ?`)
-    .bind(runId,at,position,...(entryId?[entryId]:[]),limit+1).all<{event_json:string;received_at:string;position:number}>()).results;
+    WHERE run_id=? AND (received_at,rowid)>(?,?) ${entryId?'AND entry_id=?':''}
+    ${query.phase?'AND COALESCE(json_extract(event_json,\'$.phase\'),\'official\')=?':''}
+    ${query.kind?'AND json_extract(event_json,\'$.kind\')=?':''} ORDER BY received_at,rowid LIMIT ?`)
+    .bind(runId,at,position,...(entryId?[entryId]:[]),...(query.phase?[query.phase]:[]),...(query.kind?[query.kind]:[]),limit+1)
+    .all<{event_json:string;received_at:string;position:number}>()).results;
   const result = paged(rows,limit,r=>timeKey(r.received_at,String(r.position)));
   return {...result,items:result.items.map(r=>{
     const event=JSON.parse(r.event_json) as RunEvent;
     const cutoff=event.phase==='extension'?history.extensionLockedAt:history.lockedAt??history.deadlineAt;
-    return {...event,receivedAt:r.received_at,verified:!cutoff||r.received_at<cutoff};
+    return {...event,phase:event.phase??'official',receivedAt:r.received_at,verified:!cutoff||r.received_at<cutoff};
   })};
 }
 
 export async function runReview(db: D1Database, uid: string, setId: string, runId: string, entryId: string | undefined, write?: {version: number; reflection: string | null; cause?:string|null}) {
-  const history = await requireHistory(db,uid,setId,runId,entryId);
+  const history = await requireState(db,uid,setId,runId,entryId);
   if (!history.revealedAt) conflict('交卷後可儲存個人檢討');
   const key = entryId || '';
   if (write) {

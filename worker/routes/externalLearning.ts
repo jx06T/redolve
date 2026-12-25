@@ -11,8 +11,9 @@ import { weaknessTrends } from '../services/weaknessTrends';
 import { createWeakness, listWeaknesses } from '../services/weaknesses';
 import { authorizedImage } from '../services/authorizedImage';
 import { correctionImage } from '../services/externalCorrectionImage';
+import { externalEntry, externalHistory, practiceDraftSvg, runLinks, snapshotLinks } from '../services/externalPracticeHistory';
 import { comparePracticeRun, completePracticeSet, createPracticeSet, createTextQuestion, generatePracticeSet, getPracticeSet, getPracticeSetDetail, getRunSheet, getTextQuestion, listPracticeSetRuns, listPracticeSets, listTextQuestions, practiceRun, practiceSheet, startPracticeSet, subject, submitSetResponse, updatePracticeSet } from '../services/practiceSets';
-import { appendRunEvents, endRunExtension, gradeRunExtension, listRunHistory, lockRunHistory, readRunEvents, readRunInk, revealedRunDetails, revealRunHistory, runReview, runSnapshots, saveRunSnapshot, startRunExtension } from '../services/practiceRunHistory';
+import { appendRunEvents, endRunExtension, getRunSnapshot, gradeRunExtension, listRunHistory, lockRunHistory, readRunEvents, readRunInk, revealedRunDetails, revealRunHistory, runReview, runSnapshots, saveRunSnapshot, startRunExtension } from '../services/practiceRunHistory';
 import { importReport, listReports, readExternalReport } from '../services/externalReports';
 import { AIProviderError } from '../services/ai/providerError';
 import { externalOpenApi } from '../services/externalOpenApi';
@@ -156,7 +157,10 @@ externalLearningRouter.post('/practice-sets/smart-select',async c=>{
 
 function attachSetRoutes(router:Hono<Env>,external:boolean) {
   const present=(set:Awaited<ReturnType<typeof getPracticeSet>>)=>external?{...set,questions:set.questions.map(q=>({...q,imageUrl:q.imageUrl?.replace('/api/practice/questions/','/api/v1/questions/')||null}))}:set;
-  router.get('/practice-sets',async c=>c.json(await listPracticeSets(c.env.DB,uid(c),c.req.query())));
+  router.get('/practice-sets',async c=>{
+    const sets=await listPracticeSets(c.env.DB,uid(c),c.req.query());
+    return c.json(external?{...sets,items:sets.items.map(set=>({...set,runsUrl:'/api/v1/practice-sets/'+encodeURIComponent(set.id)+'/runs'}))}:sets);
+  });
   router.post('/practice-sets',async c=>c.json(present(await createPracticeSet(c.env.DB,uid(c),await body(c),author(c))),201));
   router.post('/practice-sets/generate',async c=>{
     const set=await generatePracticeSet(c.env,uid(c),await body(c),author(c));
@@ -164,13 +168,68 @@ function attachSetRoutes(router:Hono<Env>,external:boolean) {
   });
   router.get('/practice-sets/:id',async c=>c.json(present(await getPracticeSetDetail(c.env.DB,uid(c),c.req.param('id')))));
   router.patch('/practice-sets/:id',async c=>c.json(present(await updatePracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c)))));
-  router.get('/practice-sets/:id/runs',async c=>c.json(await listPracticeSetRuns(c.env.DB,uid(c),c.req.param('id'),c.req.query())));
+  router.get('/practice-sets/:id/runs',async c=>{
+    const runs=await listPracticeSetRuns(c.env.DB,uid(c),c.req.param('id'),c.req.query());
+    return c.json(external?{...runs,items:runs.items.map(run=>({...run,links:runLinks(run.setId,run.id,run.historyAvailable)}))}:runs);
+  });
   router.post('/practice-sets/:id/runs',async c=>c.json(await startPracticeSet(c.env.DB,uid(c),c.req.param('id'),await body(c),author(c),!external),201));
-  router.get('/practice-sets/:id/runs/:runId',async c=>c.json(await practiceRun(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'))));
+  router.get('/practice-sets/:id/runs/:runId',async c=>{
+    const run=await practiceRun(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'));
+    return c.json(external?{...run,links:runLinks(run.setId,run.id,run.historyAvailable)}:run);
+  });
   router.post('/practice-sets/:id/runs/:runId/complete',async c=>c.json(await completePracticeSet(c.env.DB,uid(c),c.req.param('id'),c.req.param('runId'))));
   router.post('/practice-sets/:id/attempts',async c=>c.json(await submitSetResponse(c.env.DB,uid(c),c.req.param('id'),await body(c),author(c))));
 }
+const journal = '/practice-sets/:id/runs/:runId';
+const journalEntry=journal+'/entries/:entryId';
+const historyArgs = (c:C) => [c.env.DB, uid(c), c.req.param('id')!, c.req.param('runId')!] as const;
+const entryArgs = (c:C) => [...historyArgs(c), c.req.param('entryId')!] as const;
+externalLearningRouter.use(journal+'/*',async(c,next)=>{c.header('Cache-Control','private, no-store');await next();});
 attachSetRoutes(externalLearningRouter,true);
+
+// This is a GET-only allowlist. Phase changes, grading and journal edits stay session-only.
+externalLearningRouter.get(journal+'/history',async c=>c.json(await externalHistory(...historyArgs(c),c.req.query())));
+externalLearningRouter.get(journal+'/sheet',async c=>{
+  const sheet=await getRunSheet(...historyArgs(c));
+  return c.json({...sheet,questions:sheet.questions.map(q=>({...q,imageUrl:q.imageUrl?.replace('/api/practice/questions/','/api/v1/questions/')??null}))});
+});
+externalLearningRouter.get(journal+'/phase-details',async c=>c.json(await revealedRunDetails(...historyArgs(c))));
+externalLearningRouter.get(journal+'/comparison',async c=>c.json(await comparePracticeRun(...historyArgs(c))));
+externalLearningRouter.get(journal+'/events',async c=>c.json(await readRunEvents(...historyArgs(c),c.req.query('entryId'),c.req.query())));
+externalLearningRouter.get(journalEntry,async c=>c.json(await externalEntry(...entryArgs(c))));
+externalLearningRouter.get(journalEntry+'/events',async c=>c.json(await readRunEvents(...entryArgs(c),c.req.query())));
+externalLearningRouter.get(journalEntry+'/snapshots',async c=>{
+  const args=entryArgs(c);
+  const page=await runSnapshots(...args,c.req.query());
+  return c.json({...page,items:page.items.map(s=>snapshotLinks(args[2],args[3],args[4],s))});
+});
+const externalSnapshot=journalEntry+'/snapshots/:snapshotId';
+externalLearningRouter.get(externalSnapshot,async c=>{
+  const args=entryArgs(c);
+  const snapshot=await getRunSnapshot(...args,c.req.param('snapshotId')!,c.req.query());
+  return c.json(snapshotLinks(args[2],args[3],args[4],snapshot));
+});
+externalLearningRouter.get(externalSnapshot+'/image',async c=>{
+  const args=entryArgs(c);
+  const snapshot=await getRunSnapshot(...args,c.req.param('snapshotId')!,c.req.query());
+  if(!snapshot.digest)missing('這份快照是空白草稿');
+  return practiceDraftSvg(await readRunInk(...args,snapshot.digest));
+});
+externalLearningRouter.get(journalEntry+'/assets/:assetId',async c=>{
+  const digest=c.req.param('assetId')!;
+  const raw=await readRunInk(...entryArgs(c),digest);
+  // Revalidate only after verifying the account, set, run, entry and retained reference.
+  const tag='"'+digest+'"';
+  c.header('ETag',tag);
+  if(c.req.header('If-None-Match')?.split(',').some(part=>part.trim().replace(/^W\//,'')===tag||part.trim()==='*'))return c.body(null,304);
+  return c.body(raw,200,{'Content-Type':'application/json; charset=utf-8','X-Content-Type-Options':'nosniff'});
+});
+for(const path of [journal+'/review',journalEntry+'/review']){
+  externalLearningRouter.get(path,async c=>{
+    const review=(await runReview(...historyArgs(c),c.req.param('entryId')))!;
+    return c.json(review,200,{ETag:`"${review.version}"`});
+  });
+}
 
 // The same exercise service is available from the signed-in application. Neither external nor legacy keys enter here.
 export const practiceSetAppRouter=new Hono<Env>();
@@ -183,11 +242,9 @@ practiceSetAppRouter.use('*',async(c,next)=>{
 practiceSetAppRouter.use('*',bodyLimit({maxSize:1_000_000,onError:c=>c.json({error:{code:'BODY_TOO_LARGE',message:'Request Body 超過限制'}},413)}));
 attachSetRoutes(practiceSetAppRouter,false);
 
-const journal = '/practice-sets/:id/runs/:runId';
-const historyArgs = (c:C) => [c.env.DB, uid(c), c.req.param('id')!, c.req.param('runId')!] as const;
 practiceSetAppRouter.use(journal+'/*',async(c,next)=>{ c.header('Cache-Control','private, no-store'); await next(); });
 practiceSetAppRouter.get(journal+'/sheet',async c=>c.json(await getRunSheet(...historyArgs(c))));
-practiceSetAppRouter.get(journal+'/history',async c=>c.json(await listRunHistory(...historyArgs(c))));
+practiceSetAppRouter.get(journal+'/history',async c=>c.json(await listRunHistory(...historyArgs(c),c.req.query())));
 practiceSetAppRouter.get(journal+'/phase-details',async c=>c.json(await revealedRunDetails(...historyArgs(c))));
 practiceSetAppRouter.get(journal+'/comparison',async c=>c.json(await comparePracticeRun(...historyArgs(c))));
 practiceSetAppRouter.post(journal+'/phase-transitions',async c=>{
@@ -203,7 +260,6 @@ practiceSetAppRouter.post(journal+'/events',async c=>c.json(await appendRunEvent
 practiceSetAppRouter.get(journal+'/events',async c=>{
   return c.json(await readRunEvents(...historyArgs(c),c.req.query('entryId'),c.req.query()));
 });
-const journalEntry=journal+'/entries/:entryId';
 practiceSetAppRouter.put(journalEntry+'/extension-grade',async c=>
   c.json(await gradeRunExtension(...historyArgs(c),c.req.param('entryId')!,await body(c))));
 practiceSetAppRouter.get(journalEntry+'/snapshots',async c=>c.json(await runSnapshots(...historyArgs(c),c.req.param('entryId')!,c.req.query())));

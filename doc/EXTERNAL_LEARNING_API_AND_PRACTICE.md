@@ -10,6 +10,8 @@ Redolve 保存個人錯題、訂正、作答歷史、學習證據與練習題組
 
 ## 2. 金鑰與權限
 
+外部 AI 的唯讀、讀寫、讀寫刪除金鑰都能按需讀取本人練習作答、手寫草稿和個人檢討。這包含已核發且尚未撤銷的外部金鑰。本站登入與舊捷徑金鑰各自使用原有驗證流程。
+
 在已登入 Redolve 的設定頁「API Key 管理」建立金鑰。保留既有 iOS 捷徑金鑰的功能。
 
 | 用途 | 能力 |
@@ -61,6 +63,36 @@ Redolve 保存個人錯題、訂正、作答歷史、學習證據與練習題組
 - `text:<id>` 是獨立純文字練習題。
 
 圖片接口先核對使用權限。存入題只讀取保留的原題及本人工作區，不採用共享來源的其他使用者手寫或筆記。既有架構保存向量筆跡與原圖，因此訂正圖由 Worker 即時組合為 SVG（內含原圖及筆跡）；JPEG、PNG、WebP、GIF 可合成，其他格式仍可分別讀取原圖與向量。不增加長期儲存的訂正合成圖參照。
+
+### 3.1 逐層讀取練習題組作答證據
+
+每一步只下載正在查的資料。取得題組、成績、歷程目錄或快照清單時，回應只有文字、數字、ID 與連結。使用金鑰讀取單張圖或單份向量資料時，每次都要帶同一個帳號的 `Authorization: Bearer …`。回傳的路徑已含 `/api/v1`，只接回相同來源的網域，請勿將金鑰附在網址。
+
+| 層級 | GET 路徑（省略 `/api/v1`） | 讀取與選擇方式 |
+|---|---|---|
+| 題組 | `/practice-sets` | 依科目過濾，從 `items[].runsUrl` 找到該題組的練習輪次。 |
+| 輪次 | `/practice-sets/{id}/runs` | 取得每次的日期、結果摘要、`historyAvailable` 和 `links.historyUrl`。同一份練習重作時各有自己的 `runId`。 |
+| 作答目錄 | `R/history` | 依題序列出 `entryId`、題號、正式結果、耗時、三階段快照數和檢討旗標。可用 `questionNumber=7`（從 1 起算）、`entryId`、`questionId` 或 `result=incorrect` 篩選。 |
+| 作答與比較 | `R`、`R/sheet`、`R/phase-details`、`R/comparison` | 整輪已提交答案與摘要、當時題面、信心與延長作答結果、前一次完成的同題組。揭示前的題面會隱藏正解與提示。 |
+| 單題 | `E` | 一次取得題目文字、版本、原圖連結、提交判分 `response`、正式鎖定答案 `official` 和延長答案 `extension`。未提交判分時 `response` 可能為空。 |
+| 時間軸 | `R/events`、`E/events` | 依伺服器收到的先後分頁。可選 `phase=official` 或 `extension`、`kind=answer` 等。整卷可另給 `entryId`。同一裝置工作階段用 `deviceSession` 與 `sequence` 還原順序。 |
+| 快照 | `E/snapshots`、`E/snapshots/{snapshotId}` | 階段為 `official` 正式、`extension` 延長、`review` 訂正，預設正式。取單份詳情時沿用列表的 `phase`。依 `reason`、`verified`、`hasInk` 及 `atOrBeforeMs` 縮小範圍。 |
+| 筆跡 | `E/snapshots/{snapshotId}/image?phase=…`、`E/assets/{assetId}` | 依快照的 `imageUrl` 按需產生草稿區 SVG，或用 `inkUrl` 讀取原始向量 JSON。題目另見 `question.imageUrl` 或 `question.content`。 |
+| 個人檢討 | `R/review`、`E/review` | 揭示後可取整卷或逐題檢討原文。逐題 `cause` 是本人說明的卡住原因。尚未填寫時 `reflection` 為空，`version` 為 0。 |
+
+其中 `R=/practice-sets/{id}/runs/{runId}`，`E=R/entries/{entryId}`。同一題目在同一份題組可以有多個位置。從 `history.items[].entryId` 取得該次使用的位置識別碼。所有分頁搭配相同篩選條件，將 `nextCursor` 以 URL 編碼傳回 `cursor`，直到 `hasMore=false`。
+
+#### 外部 AI 查詢範例
+
+假設要核對某輪第 7 題在累計有效作答 5 分鐘時寫到哪裡，並比較後續訂正。
+
+1. 由題組的 `runsUrl` 選定輪次，查詢該輪的 `links.historyUrl?questionNumber=7`。
+2. 讀目錄的 `items[0].links.url`，取得該題題面及正式、延長結果。需要學生自述時讀取 `links.reviewUrl`。
+3. 查詢該題 `links.snapshots.official` 並附加 `&atOrBeforeMs=300000&limit=1`。回報實際的 `activeMs`。若只有第 3 分鐘的草稿，應註明它是第 3 分鐘留存的證據。若要找交卷稿，改用 `&reason=submit&limit=1`，逾時自動收卷則使用 `reason=timeout`。
+4. 只讀取該快照的 `imageUrl` 或 `inkUrl`，再從 `links.snapshots.review` 取得學生另存的訂正稿。題目原圖、作答草稿、原題訂正合成圖各有自己的用途。草稿圖包含該時間點的向量畫布內容。
+5. 空白快照保留時間與原因，兩個筆跡網址皆為 `null`。未同步資料無法由外部 API 讀取。`verified=0` 表示該筆快照缺少階段內的伺服器驗證。學生自評、AI 推論與實際答案應分開陳述。
+
+舊輪次與外部直接提交可由 `historyAvailable=false` 辨認。這些輪次仍有目錄和當時已提交的答案，草稿連結為 `null`。資料歸屬不符或快照不存在時回 404，尚未揭示的判分及個人檢討回 409，參數錯誤回 422。遇到速率限制時依 `Retry-After` 重試。若 SVG 太大（413），可讀取同一快照的向量 JSON。
 
 ## 4. 已提供的寫入及 AI 接口
 

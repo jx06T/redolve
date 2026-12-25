@@ -14,7 +14,7 @@ const fixturePng=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0
 
 test('external study API uses scoped keys, personal revisions, durable mixed practice and imported reports',async()=>{
   const mf=new Miniflare({modules:true,script:outputFiles[0].text,compatibilityDate:'2025-04-01',compatibilityFlags:['nodejs_compat'],
-    d1Databases:['DB'],r2Buckets:['STORAGE'],kvNamespaces:['KV'],ratelimits:{UPLOAD_LIMITER:{namespace_id:'94272502',simple:{limit:60,period:60}}},
+    d1Databases:['DB'],r2Buckets:['STORAGE'],kvNamespaces:['KV'],ratelimits:{UPLOAD_LIMITER:{namespace_id:'94272502',simple:{limit:200,period:60}}},
     bindings:{JWT_SECRET:'test-external-only',GEMINI_API_KEY:'fictional-test-key',LEARNING_ENABLED:'true',PRACTICE_ENABLED:'true',ANALYSIS_ENABLED:'true'},
     outboundService:async req=>{assert.match(req.url,/generativelanguage.googleapis.com/);return MFResponse.json({candidates:[{content:{parts:[{text:JSON.stringify({questions:[generated]})}]}}]});}});
   try {
@@ -45,6 +45,18 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     const v='/api/v1';
     assert.match(reader,/^rda_/);assert.match(legacy,/^rdv_/);
     const spec=await json(v+'/openapi.json',null);assert.equal(spec.openapi,'3.1.0');assert.ok(spec.paths['/practice-sets/generate']);
+    const journalPath='/practice-sets/{id}/runs/{runId}',entryRoute=journalPath+'/entries/{entryId}';
+    for(const suffix of ['/sheet','/history','/phase-details','/comparison','/events','/review','/entries/{entryId}',
+      '/entries/{entryId}/events','/entries/{entryId}/review','/entries/{entryId}/snapshots',
+      '/entries/{entryId}/snapshots/{snapshotId}','/entries/{entryId}/snapshots/{snapshotId}/image','/entries/{entryId}/assets/{assetId}']){
+      const operations=spec.paths[journalPath+suffix];
+      assert.deepEqual(Object.keys(operations),['get']);
+      assert.ok(operations.get.operationId);
+      assert.deepEqual(operations.get.parameters.filter(p=>p.in==='path').map(p=>p.name),[...(journalPath+suffix).matchAll(/\{(\w+)\}/g)].map(m=>m[1]));
+    }
+    assert.ok(spec.paths[entryRoute+'/snapshots/{snapshotId}/image'].get.responses['200'].content['image/svg+xml']);
+    assert.ok(!spec.paths[journalPath+'/phase-transitions']);
+    for(const match of JSON.stringify(spec).matchAll(/"#\/components\/schemas\/([\w]+)"/g))assert.ok(spec.components.schemas[match[1]],match[1]);
     await json(v+'/questions',null,'GET',undefined,401);await json(v+'/questions',legacy,'GET',undefined,401);
     await json('/api/keys',reader,'GET',undefined,401);await json('/api/keys',legacy,'GET',undefined,403);
     const page=await json(v+'/questions?limit=1',reader);assert.equal(page.items.length,1);assert.equal(page.hasMore,true);
@@ -113,7 +125,6 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     const firstUpload=await upload(writer);const uploaded=await firstUpload.json();assert.equal(firstUpload.status,200,JSON.stringify(uploaded));assert.ok(uploaded.questionId.startsWith('owned:'));
     const repeatedUpload=await upload(writer);assert.equal((await repeatedUpload.json()).id,uploaded.id);
     assert.equal((await db.prepare('SELECT COUNT(*) n FROM collection_items WHERE source_item_id=?').bind(uploaded.id).first()).n,0);
-    const prefix=reader.slice(0,16);await json('/api/keys/'+prefix,session,'DELETE');await json(v+'/questions',reader,'GET',undefined,401);
 
     assert.deepEqual(practiceSchemaStatus(()=>[master],'worker/migrations/0024_practice_run_history.sql').missing,[]);
     assert.deepEqual(practiceSchemaStatus(()=>[master],'worker/migrations/0025_practice_run_phases.sql').missing,[]);
@@ -133,6 +144,11 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     await json(journal+'/history',bobSession,'GET',undefined,404);
     await json(journal+'/history',deleter,'GET',undefined,401);
     const entryId=sheet.questions[1].id, entryPath=journal+'/entries/'+entryId;
+    const unrevealed=journal.replace('/api/study-sets',v);
+    assert.equal((await json(unrevealed+'/entries/'+entryId,reader)).question.content.correctAnswer,null);
+    assert.equal((await json(unrevealed+'/sheet',reader)).questions[0].content.correctAnswer,null);
+    await json(unrevealed+'/review',reader,'GET',undefined,409);
+    await json(unrevealed+'/phase-details',reader,'GET',undefined,409);
     const onTime={answer:{kind:'choice',optionIds:['B']}, durationMs:300000, revisits:1, answerChanges:1, usedOriginalImage:false, answeredAt:at,confidence:'certain'};
     const event={eventId:'event-1',entryId,deviceSession:'device-1',sequence:1,kind:'answer',occurredAt:at,progress:onTime};
     const answer={id:'journal-answer',runId:'journal-1',entryId,answer:{kind:'choice',optionIds:['A']},answeredAt:at};
@@ -219,5 +235,102 @@ test('external study API uses scoped keys, personal revisions, durable mixed pra
     await json(timed+'/complete',session,'POST');
     const compared=await json(timed+'/comparison',session);
     assert.equal(compared.previous.summary.correct,2);
+
+    // Walk the external read-only hierarchy via returned links, without website credentials.
+    const setLink=(await json(v+'/practice-sets',reader)).items.find(s=>s.id==='mixed-set').runsUrl;
+    const durableRuns=(await json(setLink,reader)).items;
+    const runLink=durableRuns.find(r=>r.id==='timed-journal');
+    assert.equal(runLink.historyAvailable,true);
+    const picked=await json(runLink.links.url,reader);
+    assert.equal(picked.links.historyUrl,runLink.links.historyUrl);
+    const old=durableRuns.find(r=>r.id==='run-1');
+    assert.equal(old.historyAvailable,false);
+    const legacyIndex=await json(old.links.historyUrl,reader);
+    assert.equal(legacyIndex.items[0].links.snapshots,null);
+    assert.equal((await json(legacyIndex.items[0].links.url,reader)).response.result,'correct');
+    const index=await json(picked.links.historyUrl+'?limit=1',reader);
+    assert.equal(index.items.length,1);assert.ok(index.nextCursor);
+    const second=await json(picked.links.historyUrl+'?limit=1&cursor='+encodeURIComponent(index.nextCursor),reader);
+    const chapter=second.items[0];
+    assert.equal(chapter.entryId,entryId);assert.equal(chapter.extensionSnapshots,1);assert.equal(chapter.reviewSnapshots,1);
+    assert.equal(chapter.hasReview,true);assert.equal(second.hasMore,false);
+    assert.equal(chapter.questionNumber,2);
+    assert.equal(chapter.result,'incorrect');
+    assert.equal((await json(picked.links.historyUrl+'?questionNumber=2&result=incorrect',reader)).items[0].entryId,entryId);
+    assert.equal((await json(picked.links.historyUrl+'?questionId='+encodeURIComponent(chapter.questionId),reader)).items[0].entryId,entryId);
+    assert.equal((await json(picked.links.historyUrl+'?questionNumber=2&result=correct',reader)).items.length,0);
+    await json(picked.links.historyUrl+'?questionNumber=0',reader,'GET',undefined,422);
+    assert.equal((await json(picked.links.sheetUrl,reader)).questions[1].content.correctAnswer.optionIds[0],'A');
+    assert.equal((await json(picked.links.historyUrl+'?entryId='+entryId,reader)).items.length,1);
+    assert.ok(!JSON.stringify(index).includes('strokes'));
+    const single=await json(chapter.links.url,reader);
+    const pinned=await json(index.items[0].links.url,reader);
+    assert.ok(pinned.question.imageUrl.startsWith(v+'/questions/'));
+    const pinnedImage=await call(pinned.question.imageUrl,reader);
+    assert.equal(pinnedImage.status,200);assert.deepEqual(Buffer.from(await pinnedImage.arrayBuffer()),fixturePng);
+    assert.deepEqual(single.response.answer,onTime.answer);
+    assert.deepEqual(single.official.answer,onTime.answer);
+    assert.deepEqual(single.extension.answer,answer.answer);
+    assert.equal(single.official.confidence,'certain');
+    assert.equal(single.question.id,entryId);
+    assert.equal((await json(chapter.links.reviewUrl,reader)).cause,'混淆兩個條件');
+    assert.equal((await json(picked.links.phaseDetailsUrl,reader)).extension[0].result,'correct');
+    assert.equal((await json(picked.links.comparisonUrl,reader)).previous.id,'run-1');
+    const officialDrafts=await json(chapter.links.snapshots.official,reader);
+    assert.equal(officialDrafts.items.length,0);
+    const corrections=await json(chapter.links.snapshots.review,reader);
+    const corrected=await json(corrections.items[0].detailUrl,reader);
+    assert.equal(corrected.phase,'review');
+    assert.equal(corrected.snapshotId,'review-after-reveal');
+    assert.deepEqual(await json(corrected.inkUrl,reader),ink);
+    const inkTag=(await call(corrected.inkUrl,writer)).headers.get('etag');
+    assert.equal(inkTag,'"'+corrected.digest+'"');
+    assert.equal((await call(corrected.inkUrl,reader,'GET',undefined,{'If-None-Match':inkTag})).status,304);
+    assert.equal((await call(corrected.inkUrl,other,'GET',undefined,{'If-None-Match':inkTag})).status,404);
+    assert.ok(!JSON.stringify(corrected).includes('strokes'));
+    const rendered=await call(corrected.imageUrl,reader);
+    assert.equal(rendered.status,200);
+    assert.match(rendered.headers.get('Content-Type'),/^image\/svg\+xml/);
+    assert.match(rendered.headers.get('Cache-Control'),/no-store/);
+    assert.match(await rendered.text(),/<svg[^>]*>[\s\S]*<path /);
+    assert.equal((await json(chapter.links.snapshots.extension,reader)).items[0].snapshotId,'extension-draft');
+    assert.equal((await json(chapter.links.eventsUrl+'?phase=official&kind=answer',reader)).items.length,2);
+    assert.equal((await json(chapter.links.eventsUrl+'?phase=extension',reader)).items.length,0);
+    const aiBase=v+'/practice-sets/mixed-set/runs/journal-1';
+    const aiPath=aiBase+'/entries/'+entryId;
+    await json(corrected.detailUrl.replace(picked.links.url,aiBase),reader,'GET',undefined,404);
+    const atFive=await json(aiPath+'/snapshots?atOrBeforeMs=300000&limit=1&reason=time',reader);
+    assert.equal(atFive.items[0].snapshotId,'checkpoint');
+    assert.equal((await json(aiPath+'/snapshots?atOrBeforeMs=299999',reader)).items.length,0);
+    assert.equal((await json(aiPath+'/snapshots?hasInk=false',reader)).items[0].snapshotId,'late');
+    const evilColor='#fff" onload="alert(1)';
+    await json(entryPath+'/snapshots/escaped',session,'PUT',{...snapshot,phase:'review',reason:'manual',ink:{...ink,strokes:[{...ink.strokes[0],color:evilColor}]}});
+    const escapedImage=await call(aiPath+'/snapshots/escaped/image?phase=review',reader);
+    assert.equal(escapedImage.status,200);assert.doesNotMatch(await escapedImage.text(),/onload=|alert\(/i);
+    const checked=await json(aiPath+'/snapshots?verified=true&hasInk=true&reason=submit&limit=1',reader);
+    assert.equal(checked.items[0].snapshotId,'final');
+    const blankDraft=await json(aiPath+'/snapshots/late',reader);
+    assert.equal(blankDraft.imageUrl,null);assert.equal(blankDraft.inkUrl,null);
+    assert.equal((await call(aiPath+'/snapshots/late/image',reader)).status,404);
+    await json(aiPath+'/snapshots?phase=unknown',reader,'GET',undefined,422);
+    await json(aiPath+'/snapshots?verified=maybe',reader,'GET',undefined,422);
+    await json(aiPath+'/snapshots/checkpoint?phase=extension',reader,'GET',undefined,404);
+    await json(aiPath+'/events?kind=unknown',reader,'GET',undefined,422);
+    assert.equal((await json(aiBase+'/events?entryId='+entryId,reader)).items.length,1);
+    for(const url of [picked.links.historyUrl,chapter.links.url,chapter.links.eventsUrl,chapter.links.snapshots.review,
+      corrected.detailUrl,corrected.inkUrl,corrected.imageUrl,chapter.links.reviewUrl,picked.links.reviewUrl,picked.links.comparisonUrl]){
+      assert.equal((await call(url,other)).status,404,url);
+      assert.equal((await call(url,null)).status,401,url);
+      assert.equal((await call(url.replace('/mixed-set/','/ai-set/'),reader)).status,404,url);
+    }
+    await json(corrected.inkUrl.replace(entryId,sheet.questions[0].id),reader,'GET',undefined,404);
+    await json(corrected.detailUrl.replace(entryId,sheet.questions[0].id),reader,'GET',undefined,404);
+    await json(chapter.links.url,legacy,'GET',undefined,401);
+    await json(chapter.links.reviewUrl,reader,'PUT',{reflection:'改寫'},403);
+    assert.equal((await call(chapter.links.reviewUrl,writer,'PUT',{reflection:'改寫'})).status,404);
+    assert.equal((await call(picked.links.url+'/phase-transitions',writer,'POST',{action:'reveal'})).status,404);
+    assert.equal((await call(chapter.links.eventsUrl,writer,'POST',{events:[event]})).status,404);
+    const prefix=reader.slice(0,16);await json('/api/keys/'+prefix,session,'DELETE');await json(v+'/questions',reader,'GET',undefined,401);
+    await json(corrected.inkUrl,reader,'GET',undefined,401);
   }finally{await mf.dispose();}
 });

@@ -10,7 +10,7 @@ import type { GenerationInput } from './ai/practiceGenerationPrompt';
 import { ExternalApiError } from './externalLearning';
 import type { TextQuestion, SetSettings, PracticeSet } from '../../src/types/practiceSet';
 import type { OfficialAnswer } from '../../src/types/practiceRunHistory';
-import { getRunHistory, publicHistory } from './practiceRunHistory';
+import { getRunHistory, publicHistory, runState } from './practiceRunHistory';
 
 type EntryRow = {id:string;position:number;learning_question_id:string|null;revision_id:string|null;text_question_id:string|null;weakness_ids_json:string;content_json:string;tags_json:string;item_id:string|null;saved_ref_id:string|null;origin:'ai'|'external'|null;explanation:string|null};
 type SetRow = {id:string;subject_id:string;title:string;settings_json:string;version:number;created_at:string;updated_at:string;request_hash:string};
@@ -89,14 +89,15 @@ export async function listPracticeSetRuns(db:D1Database,uid:string,setId:string,
     SELECT id,set_id,started_at,completed_at FROM practice_set_runs
     WHERE user_id=? AND set_id=? AND (started_at,id)<(?,?) ORDER BY started_at DESC,id DESC LIMIT ?
   ) SELECT recent.id,recent.set_id setId,recent.started_at startedAt,recent.completed_at completedAt,
+    EXISTS(SELECT 1 FROM practice_run_history h WHERE h.run_id=recent.id) historyAvailable,
     SUM(CASE WHEN p.result='correct' THEN 1 ELSE 0 END) correct,
     SUM(CASE WHEN p.result='incorrect' THEN 1 ELSE 0 END) incorrect,
     SUM(CASE WHEN p.result='skipped' THEN 1 ELSE 0 END) skipped,COALESCE(SUM(p.duration_ms),0) durationMs
     FROM recent LEFT JOIN practice_set_responses p ON p.run_id=recent.id
     GROUP BY recent.id ORDER BY recent.started_at DESC,recent.id DESC`).bind(uid,setId,...before,limit+1)
-    .all<{id:string;setId:string;startedAt:string;completedAt:string|null;correct:number;incorrect:number;skipped:number;durationMs:number}>()).results;
+    .all<{id:string;setId:string;startedAt:string;completedAt:string|null;historyAvailable:number;correct:number;incorrect:number;skipped:number;durationMs:number}>()).results;
   const result=paged(rows,limit,row=>timeKey(row.startedAt,row.id));
-  return {...result,items:result.items.map(({correct,incorrect,skipped,durationMs,...row})=>({...row,summary:{correct,incorrect,skipped,durationMs}}))};
+  return {...result,items:result.items.map(({correct,incorrect,skipped,durationMs,historyAvailable,...row})=>({...row,historyAvailable:!!historyAvailable,summary:{correct,incorrect,skipped,durationMs}}))};
 }
 const entriesSql=`SELECT e.*,COALESCE(r.content_json,t.content_json) content_json,q.item_id,q.saved_ref_id,t.origin,t.explanation,COALESCE(t.tags_json,i.keywords,NULLIF(sr.personal_tags,'[]'),ss.source_tags,'[]') tags_json FROM practice_set_questions e
   JOIN practice_sets s ON s.id=e.set_id LEFT JOIN learning_questions q ON q.id=e.learning_question_id AND q.user_id=s.user_id
@@ -104,9 +105,10 @@ const entriesSql=`SELECT e.*,COALESCE(r.content_json,t.content_json) content_jso
   LEFT JOIN text_practice_questions t ON t.id=e.text_question_id AND t.user_id=s.user_id
   LEFT JOIN items i ON i.id=q.item_id AND i.user_id=s.user_id LEFT JOIN saved_refs sr ON sr.id=q.saved_ref_id AND sr.user_id=s.user_id
   LEFT JOIN saved_snapshots ss ON ss.id=sr.current_snapshot_id AND ss.saved_ref_id=sr.id WHERE s.user_id=? AND s.id=?`;
-export async function getPracticeSet(db:D1Database,uid:string,id:string):Promise<PracticeSet> {
+export async function getPracticeSet(db:D1Database,uid:string,id:string,entryId?:string):Promise<PracticeSet> {
   const row=await setRow(db,uid,id);
-  const entries=(await db.prepare(entriesSql+' ORDER BY e.position').bind(uid,id).all<EntryRow>()).results;
+  const entries=(await db.prepare(entriesSql+(entryId?' AND e.id=?':'')+' ORDER BY e.position').bind(uid,id,...(entryId?[entryId]:[])).all<EntryRow>()).results;
+  if(entryId&&!entries.length)missing('找不到此題');
   return {...presentSet(row),questions:entries.map(e=>({id:e.id,questionId:e.text_question_id?`text:${e.text_question_id}`:e.learning_question_id!,revisionId:e.revision_id,
     origin:e.text_question_id?e.origin!:e.item_id?'owned':'saved',content:JSON.parse(e.content_json),weaknessIds:JSON.parse(e.weakness_ids_json),tags:parseTags(e.tags_json),explanation:e.explanation||'',
     imageUrl:e.learning_question_id?`/api/practice/questions/${e.learning_question_id}/revisions/${e.revision_id}/image`:null}))};
@@ -118,13 +120,13 @@ export function practiceSheet(set:PracticeSet, revealed:boolean):PracticeSet {
 }
 
 export async function getRunSheet(db:D1Database,uid:string,setId:string,runId:string) {
-  const run = await practiceRun(db,uid,setId,runId);
-  const set = await getPracticeSet(db,uid,setId);
-  return practiceSheet(set,!run.history || Boolean(run.history.revealedAt));
+  const history=await runState(db,uid,setId,runId);
+  if(!history)return getPracticeSetDetail(db,uid,setId);
+  return practiceSheet(await getPracticeSet(db,uid,setId),!!history.revealedAt);
 }
 
-export async function getPracticeSetDetail(db:D1Database,uid:string,setId:string) {
-  const set = await getPracticeSet(db,uid,setId);
+export async function getPracticeSetDetail(db:D1Database,uid:string,setId:string,entryId?:string) {
+  const set = await getPracticeSet(db,uid,setId,entryId);
   const hidden = await db.prepare(`SELECT 1 FROM practice_set_runs r JOIN practice_run_history h ON h.run_id=r.id
     WHERE r.user_id=? AND r.set_id=? AND h.revealed_at IS NULL LIMIT 1`).bind(uid,setId).first();
   return practiceSheet(set,!hidden);
@@ -196,11 +198,16 @@ export async function practiceRun(db:D1Database,uid:string,setId:string,runId:st
   const run=await db.prepare('SELECT id,set_id setId,started_at startedAt,completed_at completedAt FROM practice_set_runs WHERE id=? AND set_id=? AND user_id=?').bind(runId,setId,uid).first<{id:string;setId:string;startedAt:string;completedAt:string|null}>();
   if(!run)missing('找不到練習紀錄');
   const history=await getRunHistory(db,uid,setId,runId);
+  const responses=await readSetResponses(db,uid,setId,runId);
+  return {...run,historyAvailable:!!history,...(history?{history:publicHistory(history)}:{}),responses,summary:{correct:responses.filter(r=>r.result==='correct').length,incorrect:responses.filter(r=>r.result==='incorrect').length,skipped:responses.filter(r=>r.result==='skipped').length,durationMs:responses.reduce((sum,r)=>sum+Number(r.durationMs),0)}};
+}
+
+export async function readSetResponses(db:D1Database,uid:string,setId:string,runId:string,entryId?:string) {
   const rows=(await db.prepare(`SELECT r.id,r.entry_id entryId,r.answer_json,r.result,r.grading_method gradingMethod,r.duration_ms durationMs,r.revisits,r.answer_changes answerChanges,r.answered_at answeredAt,r.original_attempt_id originalAttemptId,
     e.weakness_ids_json,e.learning_question_id learningQuestionId,e.text_question_id textQuestionId
-    FROM practice_set_responses r JOIN practice_set_questions e ON e.id=r.entry_id WHERE r.run_id=? ORDER BY e.position`).bind(runId).all<{id:string;entryId:string;answer_json:string;result:'correct'|'incorrect'|'skipped';gradingMethod:'automatic'|'self'|null;durationMs:number;revisits:number;answerChanges:number;answeredAt:string;originalAttemptId:string|null;weakness_ids_json:string;learningQuestionId:string|null;textQuestionId:string|null}>()).results;
-  const responses=rows.map(({answer_json,weakness_ids_json,...r})=>({...r,answer:JSON.parse(String(answer_json)),weaknessIds:JSON.parse(String(weakness_ids_json))}));
-  return {...run,...(history?{history:publicHistory(history)}:{}),responses,summary:{correct:rows.filter(r=>r.result==='correct').length,incorrect:rows.filter(r=>r.result==='incorrect').length,skipped:rows.filter(r=>r.result==='skipped').length,durationMs:rows.reduce((sum,r)=>sum+Number(r.durationMs),0)}};
+    FROM practice_set_responses r JOIN practice_set_questions e ON e.id=r.entry_id JOIN practice_set_runs p ON p.id=r.run_id AND p.set_id=e.set_id
+    WHERE r.run_id=? AND e.set_id=? AND p.user_id=? ${entryId?'AND r.entry_id=?':''} ORDER BY e.position`).bind(runId,setId,uid,...(entryId?[entryId]:[])).all<{id:string;entryId:string;answer_json:string;result:'correct'|'incorrect'|'skipped';gradingMethod:'automatic'|'self'|null;durationMs:number;revisits:number;answerChanges:number;answeredAt:string;originalAttemptId:string|null;weakness_ids_json:string;learningQuestionId:string|null;textQuestionId:string|null}>()).results;
+  return rows.map(({answer_json,weakness_ids_json,...r})=>({...r,answer:JSON.parse(String(answer_json)),weaknessIds:JSON.parse(String(weakness_ids_json))}));
 }
 export async function submitSetResponse(db:D1Database,uid:string,setId:string,raw:unknown,by:string) {
   const v=object(raw),id=opId(v.id),runId=opId(v.runId),entryId=opId(v.entryId),run=await practiceRun(db,uid,setId,runId);
