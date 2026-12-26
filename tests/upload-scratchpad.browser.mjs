@@ -71,7 +71,7 @@ test('image multi-selection and scratchpad folding preserve user content', async
         const writes = [];
         await fixture(context, true, writes);
         const page = await context.newPage();
-        await page.goto(base + '/search?scope=mine&q=測試');
+        await page.goto(base + '/study?source=owned');
         await page.waitForLoadState('networkidle');
         const area = page.locator('#problem-browser-item .transition-\\[height\\]');
         const height = async () => (await area.boundingBox()).height;

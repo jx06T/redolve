@@ -18,6 +18,8 @@ export interface DrawData {
   baseWidth?: number;
   baseHeight?: number;
   calcSpaceHeight?: number;
+  /** 練習作答紙題文及選項的高度（與筆跡使用同一個座標系）。舊稿只有空白草稿區。 */
+  promptHeight?: number;
   expansions?: { addedHeight: number; atY: number }[];
 }
 

@@ -1,21 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import Panzoom from '@panzoom/panzoom';
 import type { PanzoomObject } from '@panzoom/panzoom';
-import { Check, X, Minus, Plus, Undo2, Redo2, ZoomIn, ZoomOut } from 'lucide-react';
-import { DrawCanvas } from './DrawCanvas';
-import { FloatingPenToolbar } from './FloatingPenToolbar';
+import { Check, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { PracticeWorksheet, type WorksheetDraft } from './PracticeWorksheet';
 import { AppDialog } from './AppDialog';
-import { CALC_SPACE_STEP } from '../config/constants';
-import { runDrawingCommand } from '../services/drawingCommands';
 import { LearningDataDialog } from './LearningDataButton';
 import { RichText } from './RichText';
 import { practiceService, syncPractice } from '../services/practiceService';
-import { gradePractice } from '../types/practice';
+import { gradePractice, hasChoiceKey } from '../types/practice';
 import type { AttemptInput, PracticeQuestion } from '../types/practice';
-import type { LearningAnswer } from '../types/learning';
 import { useStore } from '../store/useStore';
 import { API_BASE } from '../services/api';
-const button = 'rounded-xl border border-border-subtle bg-surface px-4 py-2 text-sm disabled:opacity-40';
 const actionControl = 'inline-flex h-12 w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-xl border px-1 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-primary disabled:opacity-40 sm:px-3 sm:text-sm';
 const actionButton = actionControl + ' border-border-subtle bg-surface';
 const primaryAction = actionControl + ' border-primary/30 bg-primary/10 text-primary-600 hover:bg-primary/15 dark:text-primary-300';
@@ -55,21 +50,20 @@ export function PracticeQuestionCard({ question, sessionId, next, onRecorded }: 
   question: PracticeQuestion; sessionId: string; next: () => void; onRecorded: (result: import('../types/practice').PracticeRoundResult) => void;
 }) {
   const uid = useStore(s => s.currentUser?.id || ''), eventId = useRef(crypto.randomUUID());
-  const tool = useStore(s => s.tool), penColor = useStore(s => s.penColor), penWidth = useStore(s => s.penWidth);
-  const [answer, setAnswer] = useState<LearningAnswer>(null), [revealed, setRevealed] = useState(false);
+  const [draft, setDraft] = useState<WorksheetDraft>({ answer: null });
+  const { answer } = draft;
+  const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [editKey, setEditKey] = useState(false);
   const [openImage, setOpenImage] = useState(false), [everImage, setEverImage] = useState(false);
   const [currentQuestion, setCurrentQuestion] = useState(question);
   const displayContent = currentQuestion.content;
-  const [height, setHeight] = useState(400);
   const card = useRef<HTMLDivElement>(null), answerPanel = useRef<HTMLDivElement>(null), errorPanel = useRef<HTMLParagraphElement>(null);
   const answeredAt = useRef<string | null>(null);
   const active = useRef(true), lock = useRef(false);
   useEffect(() => { active.current = true; card.current?.scrollIntoView({ block: 'start' }); return () => { active.current = false; }; }, []);
   useEffect(() => { if (revealed) answerPanel.current?.scrollIntoView({ block: 'nearest' }); }, [revealed]);
   useEffect(() => { if (error) errorPanel.current?.scrollIntoView({ block: 'nearest' }); }, [error]);
-  const choice = ['single_choice', 'multiple_choice'].includes(displayContent.questionType);
-  const automatic = choice && displayContent.correctAnswer?.kind === 'choice';
+  const automatic = hasChoiceKey(displayContent);
   let automaticResult: 'correct' | 'incorrect' | null = null;
   if (revealed && automatic) {
     try { automaticResult = gradePractice(displayContent, answer).result; }
@@ -103,41 +97,15 @@ export function PracticeQuestionCard({ question, sessionId, next, onRecorded }: 
   const key = displayContent.correctAnswer;
   const keyLabel = !key ? '尚無正解，可先自評' : key.kind === 'text' ? key.text : key.optionIds.map(id => displayContent.options.find(o => o.id === id)?.label).join('、');
   return <div ref={card} className="space-y-3 pb-28">
-    <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5">
-      <RichText text={displayContent.ocrText} className="text-base leading-relaxed" />
-      {choice ? <fieldset disabled={revealed || busy} className="space-y-2"><legend className="sr-only">本次作答</legend>
-        {displayContent.options.map(o => <label key={o.id} className="flex items-start gap-3 rounded-xl border border-border-subtle p-3 leading-6">
-          <input type={displayContent.questionType === 'single_choice' ? 'radio' : 'checkbox'} name={question.sessionItemId} className="m-0"
-            checked={answer?.kind === 'choice' && answer.optionIds.includes(o.id)} onChange={e => {
-              const previous = answer?.kind === 'choice' ? answer.optionIds : [];
-              setAnswer({ kind: 'choice', optionIds: displayContent.questionType === 'single_choice' ? [o.id] : e.target.checked ? [...previous, o.id] : previous.filter(id => id !== o.id) });
-            }} /><span className="min-w-0 break-words">{o.label}　<RichText inline text={o.text} /></span>
-        </label>)}
-      </fieldset> : <label className="block text-sm">本次答案（也可在草稿作答）<textarea disabled={revealed || busy} maxLength={16000} rows={3}
-        value={answer?.kind === 'text' ? answer.text : ''} onChange={e => setAnswer(e.target.value ? { kind: 'text', text: e.target.value } : null)}
-        className="mt-2 w-full rounded-xl border border-border-subtle bg-page-bg p-3" /></label>}
+    <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-4 sm:p-5">
+      <PracticeWorksheet content={displayContent} draft={draft} label="本輪草稿（換題即清除）"
+        onAnswer={answer => setDraft(prev => ({ ...prev, answer }))} answerLocked={revealed || busy}
+        onInk={ink => setDraft(prev => ({ ...prev, ink }))} />
       {revealed && <div ref={answerPanel} className="space-y-3 rounded-2xl bg-page-bg p-4">
         <p className="text-sm">正解：<RichText inline text={keyLabel} /></p>
         {automaticResult && <p role="status" className={'rounded-xl border px-3 py-2 text-sm ' + resultTone[automaticResult]}>自動判分：{automaticResult === 'correct' ? '這次答對' : '這次答錯'}（尚未記錄）</p>}
       </div>}
       {error && <p ref={errorPanel} role="alert" className="text-sm">{error}</p>}
-      <section aria-label="本輪草稿" className="space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-sm text-text-muted">本輪草稿（離開即清除）</span>
-          <div role="group" aria-label="草稿操作" className="flex items-center gap-1">
-            <button type="button" className={button + ' flex min-h-11 items-center gap-1.5 px-3'} onClick={() => runDrawingCommand('undo', null)} title="復原上一筆"><Undo2 size={15} />復原</button>
-            <button type="button" className={button + ' flex min-h-11 items-center gap-1.5 px-3'} onClick={() => runDrawingCommand('redo', null)} title="重做上一筆"><Redo2 size={15} />重做</button>
-          </div>
-        </div>
-        <div data-practice-scratchpad className="relative overflow-hidden rounded-2xl border border-border-subtle bg-page-bg" style={{ height }}>
-          <DrawCanvas calcSpaceHeight={height} activeTool={tool} activeColor={penColor} activeWidth={penWidth} />
-        </div>
-        <div role="group" aria-label="草稿長度" className="flex justify-end gap-1">
-          <button type="button" className={button + ' flex min-h-11 items-center gap-1.5 px-3'} disabled={height <= 100} onClick={() => setHeight(h => Math.max(100, h - CALC_SPACE_STEP))} title={`縮短 ${CALC_SPACE_STEP}px，保留筆跡`}><Minus size={15} />縮短</button>
-          <button type="button" className={button + ' flex min-h-11 items-center gap-1.5 px-3'} onClick={() => setHeight(h => h + CALC_SPACE_STEP)} title={`延伸 ${CALC_SPACE_STEP}px`}><Plus size={15} />延伸</button>
-        </div>
-      </section>
-      <FloatingPenToolbar />
     </section>
     <div role="group" aria-label="練習操作" aria-busy={busy} className="fixed inset-x-2 bottom-16 z-20 mx-auto max-w-2xl rounded-2xl border border-border-subtle bg-surface p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_4px_20px_rgba(0,0,0,0.03)] sm:inset-x-4 md:bottom-3">
         <div className="grid grid-cols-[1fr_1fr_2fr_0.75fr] items-center gap-1.5">
@@ -159,12 +127,12 @@ export function PracticeQuestionCard({ question, sessionId, next, onRecorded }: 
       if (!q.id || !q.revisionId) { setError('題目目前無法使用'); return; }
       const changedShape = q.content.questionType !== displayContent.questionType || JSON.stringify(q.content.options.map(o => o.id)) !== JSON.stringify(displayContent.options.map(o => o.id));
       let needsAnswer = changedShape;
-      if (['single_choice', 'multiple_choice'].includes(q.content.questionType) && q.content.correctAnswer?.kind === 'choice') {
+      if (hasChoiceKey(q.content)) {
         try { gradePractice(q.content, changedShape ? null : answer); } catch { needsAnswer = true; }
       }
       setCurrentQuestion({ ...currentQuestion, ...q, id: q.id, revisionId: q.revisionId }); setEditKey(false);
       setError(needsAnswer ? '題目資料已更新，請確認本次作答後再查看答案。' : '');
-      if (changedShape) setAnswer(null);
+      if (changedShape) setDraft(prev => ({ ...prev, answer: null }));
       if (needsAnswer) setRevealed(false);
     }} />}
     {openImage && <PracticeImage url={`${API_BASE.replace(/\/api\/?$/, '')}${question.imageUrl}`} close={() => setOpenImage(false)} />}

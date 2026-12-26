@@ -1,4 +1,4 @@
-import React, { useRef, useEffect, useState, useCallback } from 'react';
+import React, { useRef, useEffect, useState, useCallback, useImperativeHandle } from 'react';
 import getStroke from 'perfect-freehand';
 import { DrawData, Stroke, EraserMask } from '../types';
 import { useStore } from '../store/useStore';
@@ -8,7 +8,17 @@ import { activateDrawingCanvas, registerDrawingCommands } from '../services/draw
 import {beginWorkInteraction,endWorkInteraction} from '../services/workInteraction';
 import {rebaseInkHistory} from '../services/workMerge';
 
+export interface CanvasCommands {
+  undo: () => boolean;
+  redo: () => boolean;
+  clear: () => boolean;
+}
+
 interface DrawCanvasProps {
+  commandsRef?: React.Ref<CanvasCommands>;
+  promptHeight?: number;
+  onSurfaceTap?: (clientX: number, clientY: number) => boolean;
+  onClearDrawData?: (drawData: DrawData) => void;
   initialDrawData?: DrawData | string | null;
   readOnly?: boolean;
   inkVisible?: boolean;
@@ -89,6 +99,10 @@ function computeScale(strokesList: Stroke[], currentWidth: number, storedBaseWid
 }
 
 export const DrawCanvas: React.FC<DrawCanvasProps> = ({
+  commandsRef,
+  promptHeight,
+  onSurfaceTap,
+  onClearDrawData,
   initialDrawData,
   readOnly = false,
   inkVisible = true,
@@ -108,7 +122,8 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
   const [canvasHeight, setCanvasHeight] = useState<number>(400);
   const [canvasWidth, setCanvasWidth] = useState<number>(800);
 
-  const initialParsed = parseDrawData(initialDrawData);
+  const initialParsed = React.useMemo(() => parseDrawData(initialDrawData), [initialDrawData]);
+  const tap = useRef<{ id: number; x: number; y: number } | null>(null);
   const [strokes, setStrokes] = useState<Stroke[]>(() => initialParsed.strokes);
   const [eraserMasks, setEraserMasks] = useState<EraserMask[]>(() => initialParsed.eraserMasks);
   const [baseWidth, setBaseWidth] = useState<number | undefined>(initialParsed.baseWidth);
@@ -225,12 +240,10 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     (
       updatedStrokes: Stroke[],
       updatedErasers: EraserMask[] = eraserMasksRef.current,
-      currentHeight: number = canvasHeightRef.current,
-      currentWidth: number = canvasWidthRef.current,
-      erased = false
+      reason: 'draw' | 'erase' | 'clear' = 'draw'
     ) => {
-      const activeBaseW = baseWidthRef.current || currentWidth || DEFAULT_BASE_WIDTH;
-      const activeBaseH = baseHeightRef.current || currentHeight || 600;
+      const activeBaseW = baseWidthRef.current || canvasWidthRef.current || DEFAULT_BASE_WIDTH;
+      const activeBaseH = baseHeightRef.current || canvasHeightRef.current || 600;
       const fallbackCalcHeight = typeof calcSpaceHeightRef.current === 'number' ? calcSpaceHeightRef.current : DEFAULT_CALC_SPACE_HEIGHT;
       const payload: DrawData = {
         strokes: updatedStrokes,
@@ -238,13 +251,14 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
         baseWidth: activeBaseW,
         baseHeight: activeBaseH,
         calcSpaceHeight: fallbackCalcHeight,
-        expansions: [{ addedHeight: fallbackCalcHeight, atY: currentHeight }],
+        promptHeight,
+        expansions: [{ addedHeight: fallbackCalcHeight, atY: canvasHeightRef.current }],
       };
       lastSavedDataJsonRef.current = JSON.stringify(payload);
-      const save = erased ? onSaveErasedDrawData ?? onSaveDrawData : onSaveDrawData;
-      save?.(payload);
+      const handler = reason === 'erase' ? onSaveErasedDrawData : reason === 'clear' ? onClearDrawData : undefined;
+      (handler ?? onSaveDrawData)?.(payload);
     },
-    [onSaveDrawData, onSaveErasedDrawData]
+    [onSaveDrawData, onSaveErasedDrawData, onClearDrawData, promptHeight]
   );
 
   const rememberChange = (snapshot: Snapshot) => {
@@ -269,6 +283,20 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     return true;
   };
   const historyRef = useRef(changeHistory); historyRef.current = changeHistory;
+  useImperativeHandle(commandsRef, () => ({
+    undo: () => changeHistory('undo'),
+    redo: () => changeHistory('redo'),
+    clear: () => {
+      if (readOnly || !inkVisible || drawingActiveRef.current || !strokesRef.current.length) return false;
+      rememberChange({ strokes: strokesRef.current, eraserMasks: eraserMasksRef.current });
+      strokesRef.current = [];
+      eraserMasksRef.current = [];
+      setStrokes([]);
+      setEraserMasks([]);
+      emitSave([], [], 'clear');
+      return true;
+    },
+  }));
   useEffect(()=>{
     const element=containerRef.current;
     if(!element || !isVisible || readOnly || !inkVisible)return;
@@ -532,9 +560,15 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     lastErasePosRef.current = { x: screenX, y: screenY };
   }, [eraseAt, activeWidth]);
 
+  const pan = promptHeight === undefined ? 'pan-y' : 'pan-x pan-y';
+  const touchAction = readOnly || !allowTouchDrawing ? pan : 'none';
+
   // Pointer Event Handlers (PointerType Separation & Stylus Precision)
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (readOnly || !inkVisible) return;
+    // A stylus always annotates text. Only an unmoved mouse/finger can activate a row.
+    tap.current = onSurfaceTap && e.isPrimary && e.button === 0 && e.pointerType !== 'pen' && activeTool !== 'eraser' && !isEraserActive
+      ? { id: e.pointerId, x: e.clientX, y: e.clientY } : null;
 
     // Hardware stylus eraser tip / side button detection (e.buttons === 32 or pointerType === 'eraser')
     const isHardwareEraser = e.buttons === 32 || (e as any).pointerType === 'eraser' || e.button === 5;
@@ -581,12 +615,12 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     }
 
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const x = (e.clientX - rect.left) * canvas.clientWidth / rect.width;
+    const y = (e.clientY - rect.top) * canvas.clientHeight / rect.height;
     const pressure = e.pressure || 0.5;
 
     // Initialize baseWidth if first time drawing
-    if (!baseWidthRef.current) {
+    if (!baseWidthRef.current || (promptHeight && !initialParsed.baseWidth && !strokesRef.current.length)) {
       baseWidthRef.current = canvasWidth;
       baseHeightRef.current = canvasHeight;
       setBaseWidth(canvasWidth);
@@ -614,8 +648,9 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     if (!canvas) return;
 
     const rect = canvas.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+    const x = (e.clientX - rect.left) * canvas.clientWidth / rect.width;
+    const y = (e.clientY - rect.top) * canvas.clientHeight / rect.height;
+    if (tap.current && Math.hypot(e.clientX - tap.current.x, e.clientY - tap.current.y) > 5) tap.current = null;
 
     const isEffectiveEraser = isEraserActive || activeTool === 'eraser';
 
@@ -640,6 +675,8 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const start = tap.current;
+    tap.current = null;
     drawingActiveRef.current = false;
     endWorkInteraction(interactionToken.current);
     try {
@@ -653,14 +690,14 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     lastErasePosRef.current = null;
     setIsErasingLive(false);
     if (e.pointerType === 'pen') {
-      e.currentTarget.style.touchAction = readOnly ? 'pan-y' : (allowTouchDrawing ? 'none' : 'pan-y');
+      e.currentTarget.style.touchAction = touchAction;
     }
 
     if (isErasingRef.current) {
       isErasingRef.current = false;
       if (hasErasedChangeRef.current) {
         if(erasingStartRef.current)rememberChange(erasingStartRef.current);
-        emitSave(strokesRef.current, eraserMasksRef.current, canvasHeightRef.current, canvasWidthRef.current, true);
+        emitSave(strokesRef.current, eraserMasksRef.current, 'erase');
         hasErasedChangeRef.current = false;
       }
       erasingStartRef.current = null;
@@ -674,6 +711,12 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
       return;
     }
 
+    if (start?.id === e.pointerId && Math.hypot(e.clientX - start.x, e.clientY - start.y) <= 5
+      && onSurfaceTap?.(start.x, start.y)) {
+      setIsDrawing(false);
+      setCurrentPoints([]);
+      return;
+    }
     if (!isDrawing) return;
     setIsDrawing(false);
 
@@ -700,16 +743,17 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
       strokesRef.current = nextStrokes;
       setStrokes(nextStrokes);
       setCurrentPoints([]);
-      emitSave(nextStrokes, eraserMasksRef.current, canvasHeightRef.current, canvasWidthRef.current);
+      emitSave(nextStrokes);
     }
   };
 
   const handlePointerCancel = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    tap.current = null;
     drawingActiveRef.current = false;
     endWorkInteraction(interactionToken.current);
     if(erasingStartRef.current && hasErasedChangeRef.current) {
       rememberChange(erasingStartRef.current);
-      emitSave(strokesRef.current, eraserMasksRef.current, canvasHeightRef.current, canvasWidthRef.current, true);
+      emitSave(strokesRef.current, eraserMasksRef.current, 'erase');
     }
     erasingStartRef.current = null;
     hasErasedChangeRef.current = false;
@@ -726,7 +770,7 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
     isErasingRef.current = false;
     setIsErasingLive(false);
     if (e.pointerType === 'pen') {
-      e.currentTarget.style.touchAction = readOnly ? 'pan-y' : (allowTouchDrawing ? 'none' : 'pan-y');
+      e.currentTarget.style.touchAction = touchAction;
     }
   };
 
@@ -815,11 +859,7 @@ export const DrawCanvas: React.FC<DrawCanvasProps> = ({
             width={canvasWidth}
             height={canvasHeight}
             style={{
-              touchAction: readOnly
-                ? 'pan-y'
-                : allowTouchDrawing
-                  ? 'none'
-                  : 'pan-y',
+              touchAction,
               WebkitTouchCallout: 'none',
               WebkitUserSelect: 'none',
               userSelect: 'none',

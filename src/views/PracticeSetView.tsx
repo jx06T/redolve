@@ -4,15 +4,14 @@ import { useStore } from '../store/useStore';
 import { requestPracticeSet as api } from '../services/practiceSetService';
 import { API_BASE } from '../services/api';
 import { RichText } from '../components/RichText';
-import { DrawCanvas } from '../components/DrawCanvas';
-import { FloatingPenToolbar } from '../components/FloatingPenToolbar';
+import { PracticeWorksheet, type AnswerMode } from '../components/PracticeWorksheet';
 import { PracticeImage } from '../components/PracticeQuestionCard';
 import { PracticeSetHistory } from '../components/PracticeSetHistory';
 import { PracticeSetRunResult } from '../components/PracticeSetRunResult';
 import { displayAnswer, type LearningAnswer } from '../types/learning';
 import type { DrawData, TaxonomyNode } from '../types';
 import type { PracticeSet, PracticeSetSummary, SetEntry, SetRun } from '../types/practiceSet';
-import { gradePractice } from '../types/practice';
+import { gradePractice, hasChoiceKey } from '../types/practice';
 import { blankRunDraft, usePracticeRunJournal } from '../hooks/usePracticeRunJournal';
 import { clearRunSession, getRunDrafts, getRunSession, getRunSessions, putRunSession, runPath, syncOtherRuns, type RunDraft } from '../services/practiceRunJournal';
 import { confidenceLabels, type OfficialAnswer, type RunConfidence, type RunHistoryState } from '../types/practiceRunHistory';
@@ -21,28 +20,19 @@ const button='min-h-11 rounded-xl border border-border-subtle bg-surface px-4 py
 const primary=button+' border-primary/30 bg-primary/10 text-primary';
 const field='mt-1 block w-full rounded-xl border border-border-subtle bg-surface px-3 py-2 text-sm';
 const blank=blankRunDraft;
-const selection=(entry:SetEntry)=>['single_choice','multiple_choice'].includes(entry.content.questionType);
-const automatic=(entry:SetEntry)=>selection(entry)&&entry.content.correctAnswer?.kind==='choice';
+const automatic=(entry:SetEntry)=>hasChoiceKey(entry.content);
 const flattenTopics=(nodes:TaxonomyNode[]):TaxonomyNode[]=>nodes.flatMap(node=>[node,...flattenTopics(node.children||[])]);
 
 function SetQuestion({entry,draft,change,changeAnswer,changeInk,commitAnswer,clearInk,review,frozen,showTags,showHints,showAnswer,showConfidence}: {
   entry:SetEntry;draft:RunDraft;change:(patch:Partial<RunDraft>)=>void;
-  changeAnswer:(answer:LearningAnswer,mode:'immediate'|'settle'|'compose')=>void;changeInk:(ink:DrawData,erased:boolean)=>void;
-  commitAnswer:()=>void;clearInk?:()=>void;review:boolean;frozen:boolean;showTags:boolean;showHints:boolean;showAnswer:boolean;showConfidence:boolean;
+  changeAnswer:(answer:LearningAnswer,mode:AnswerMode)=>void;changeInk:(ink:DrawData,erased:boolean)=>void;
+  commitAnswer:()=>void;clearInk:(ink:DrawData)=>void;review:boolean;frozen:boolean;showTags:boolean;showHints:boolean;showAnswer:boolean;showConfidence:boolean;
 }) {
-  const tool=useStore(s=>s.tool),penColor=useStore(s=>s.penColor),penWidth=useStore(s=>s.penWidth);
   const [image,setImage]=useState(false);
-  const [height,setHeight]=useState(draft.ink?.calcSpaceHeight||360);
-  const [canvasRevision,setCanvasRevision]=useState(0);
-  const composing=useRef(false);
   return <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-4 sm:p-5">
     {showTags&&entry.tags.length>0&&<div className="flex flex-wrap gap-2 text-xs text-text-muted">{entry.tags.map(tag=><span key={tag} className="rounded-xl bg-page-bg px-2 py-1">#{tag}</span>)}</div>}
-    <RichText text={entry.content.ocrText} className="leading-relaxed" />
-    {selection(entry)?<fieldset disabled={frozen} className="space-y-2"><legend className="sr-only">作答</legend>{entry.content.options.map(option=><label key={option.id} className="flex min-h-12 items-center gap-3 rounded-xl border border-border-subtle p-3">
-      <input type={entry.content.questionType==='single_choice'?'radio':'checkbox'} name={entry.id} checked={draft.answer?.kind==='choice'&&draft.answer.optionIds.includes(option.id)} onChange={e=>{const previous=draft.answer?.kind==='choice'?draft.answer.optionIds:[];changeAnswer({kind:'choice',optionIds:entry.content.questionType==='single_choice'?[option.id]:e.target.checked?[...previous,option.id]:previous.filter(id=>id!==option.id)},'immediate');}} />
-      <span className="min-w-0 break-words">{option.label}　<RichText text={option.text} inline /></span></label>)}</fieldset>:<label className="block text-sm">本次答案<textarea readOnly={frozen} value={draft.answer?.kind==='text'?draft.answer.text:''}
-        onCompositionStart={()=>{composing.current=true;}} onCompositionEnd={e=>{composing.current=false;changeAnswer(e.currentTarget.value?{kind:'text',text:e.currentTarget.value}:null,'settle');}}
-        onChange={e=>changeAnswer(e.target.value?{kind:'text',text:e.target.value}:null,composing.current?'compose':'settle')} onBlur={commitAnswer} rows={3} maxLength={16000} className="mt-2 w-full rounded-xl border border-border-subtle bg-page-bg p-3" /></label>}
+    <PracticeWorksheet content={entry.content} draft={draft} onAnswer={changeAnswer} onCommitAnswer={commitAnswer}
+      onInk={changeInk} onClear={clearInk} readOnly={frozen} />
     {showConfidence&&<fieldset className="flex flex-wrap gap-2" disabled={frozen}><legend className="mb-1 text-xs text-text-muted">作答信心（選填）</legend>
       {(Object.keys(confidenceLabels) as RunConfidence[]).map(value=><button key={value} type="button" aria-pressed={draft.confidence===value}
         className={draft.confidence===value?primary:button} onClick={()=>change({confidence:draft.confidence===value?undefined:value})}>{confidenceLabels[value]}</button>)}
@@ -50,15 +40,6 @@ function SetQuestion({entry,draft,change,changeAnswer,changeInk,commitAnswer,cle
     {entry.imageUrl&&<button className={button} onClick={()=>{setImage(true);if(!frozen)change({usedOriginalImage:true});}}>檢視原圖</button>}
     {(showAnswer||review)&&<div className="rounded-xl bg-page-bg p-4 text-sm"><p>正解　<RichText text={displayAnswer(entry.content.correctAnswer,entry.content)} inline /></p>{(showHints||review)&&entry.explanation&&<RichText text={entry.explanation} className="mt-2" />}</div>}
     {review&&!automatic(entry)&&<div className="flex flex-wrap gap-2"><button className={button+(draft.selfResult==='correct'?' border-status-resolved bg-status-resolved/15':'')} onClick={()=>change({selfResult:'correct',skipped:false})}>答對</button><button className={button+(draft.selfResult==='incorrect'?' border-status-eraser bg-status-eraser/15':'')} onClick={()=>change({selfResult:'incorrect',skipped:false})}>答錯</button><button aria-pressed={draft.skipped} className={button+(draft.skipped?' bg-primary/10 text-primary':'')} onClick={()=>change({selfResult:undefined,skipped:true})}>略過</button></div>}
-    {(!frozen||Boolean(draft.ink?.strokes.length))&&<>
-      <div className="flex items-center justify-between gap-2 text-sm text-text-muted"><span>{frozen?'本次草稿':'草稿'}</span>
-        {!frozen&&<div className="flex gap-2">{clearInk&&draft.ink?.strokes.length?<button className={button} onClick={()=>{clearInk();setCanvasRevision(n=>n+1);}}>清空</button>:null}<button className={button} onClick={()=>setHeight(h=>h+160)}>延伸</button></div>}
-      </div>
-      <div data-practice-scratchpad className="relative overflow-hidden rounded-2xl border border-border-subtle bg-page-bg" style={{height}}>
-        <DrawCanvas key={canvasRevision} initialDrawData={draft.ink} calcSpaceHeight={height} readOnly={frozen} activeTool={tool} activeColor={penColor} activeWidth={penWidth}
-          onSaveDrawData={ink=>changeInk(ink,false)} onSaveErasedDrawData={ink=>changeInk(ink,true)}/>
-      </div>{!frozen&&<FloatingPenToolbar />}
-    </>}
     {image&&entry.imageUrl&&<PracticeImage url={`${API_BASE.replace(/\/api\/?$/,'')}${entry.imageUrl}`} close={()=>setImage(false)} />}
   </section>;
 }
@@ -170,13 +151,13 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExten
   </section>;
   const frozen=busy||!canEdit;
   let autoResult:string|undefined;if(review&&automatic(entry)&&draft.answer){try{autoResult=gradePractice(entry.content,draft.answer).result;}catch{}}
-  return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`${extending?'延長作答 · ':''}第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&!extending&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={()=>void exit()}>離開練習</button></div>
+  return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2 pr-14"><h2 className="min-w-0 break-words font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`${extending?'延長作答 · ':''}第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&!extending&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={()=>void exit()}>離開練習</button></div>
     <div className="flex flex-wrap gap-1.5">{set.questions.map((q,i)=><button key={q.id} disabled={busy||!!submission.current} aria-current={i===index?'step':undefined} className={'size-10 rounded-xl border border-border-subtle text-xs '+(i===index?'bg-primary/15 text-primary':drafts[q.id]?.answer?'bg-status-resolved/10':'bg-surface')} onClick={()=>navigate(i)}>{i+1}</button>)}</div>
     <SetQuestion key={`${extending?'extension':'official'}:${entry.id}`} entry={entry} draft={draft} change={patch=>{
       if(!submission.current&&(!frozen||review))journal.update(entry.id,patch,'confidence' in patch?'confidence':undefined);
     }}
       changeAnswer={(answer,mode)=>{if(!frozen)journal.changeAnswer(entry.id,answer,mode);}} commitAnswer={()=>{if(!frozen)journal.commitAnswer(entry.id);}}
-      changeInk={(ink,erased)=>{if(!frozen)journal.updateInk(entry.id,ink,erased);}} clearInk={run.history?()=>journal.clearInk(entry.id):undefined}
+      changeInk={(ink,erased)=>{if(!frozen)journal.updateInk(entry.id,ink,erased);}} clearInk={ink=>{if(!frozen)journal.clearInk(entry.id,ink);}}
       review={review} frozen={frozen} showTags={!set.settings.hideTags} showAnswer={!history&&!set.settings.hideAnswers} showHints={!set.settings.hideHints} showConfidence={!!history&&!extending&&!review&&!history.lockedAt}/>
     {autoResult&&<p className={autoResult==='correct'?'text-status-resolved':'text-status-eraser'}>{autoResult==='correct'?'答對':'答錯'}</p>}
     {error&&<p role="alert" className="text-status-eraser text-sm">{error}</p>}

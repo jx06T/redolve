@@ -5,10 +5,8 @@ import type { SetEntry } from '../types/practiceSet';
 import { confidenceLabels, type RunEvent, type RunPhase, type RunReview, type RunSnapshot } from '../types/practiceRunHistory';
 import { requestPracticeSet as api } from '../services/practiceSetService';
 import { SharingApiError } from '../services/sharingApi';
-import { DrawCanvas } from './DrawCanvas';
+import { PracticeWorksheet } from './PracticeWorksheet';
 import { RichText } from './RichText';
-import { useStore } from '../store/useStore';
-import { FloatingPenToolbar } from './FloatingPenToolbar';
 import { downloadPracticeJson } from '../services/practiceRunExport';
 
 const button='min-h-11 rounded-xl border border-border-subtle bg-surface px-3 py-2 text-sm disabled:opacity-50';
@@ -99,9 +97,8 @@ export function PracticeRunReview({path,label,showCause=false}: {path:string;lab
   </section>;
 }
 
-function CorrectionSnapshot({path,initial,onSave,onCancel}: {path:string;initial:DrawData|null;onSave:()=>void;onCancel:()=>void}) {
-  const tool=useStore(s=>s.tool),color=useStore(s=>s.penColor),width=useStore(s=>s.penWidth);
-  const [ink,setInk]=useState<DrawData|null>(initial),[height,setHeight]=useState(initial?.calcSpaceHeight??360);
+function CorrectionSnapshot({path,question,initial,onSave,onCancel}: {path:string;question:SetEntry;initial:DrawData|null;onSave:()=>void;onCancel:()=>void}) {
+  const [ink,setInk]=useState<DrawData|null>(initial);
   const [busy,setBusy]=useState(false),[error,setError]=useState('');
   const started=useRef(performance.now());
   const request=useRef<{id:string;ink:DrawData;activeMs:number;capturedAt:string}|null>(null);
@@ -114,12 +111,8 @@ function CorrectionSnapshot({path,initial,onSave,onCancel}: {path:string;initial
     finally{setBusy(false);}
   }
   return <section className="space-y-2">
-    <div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">訂正草稿</span><button className={button} type="button" disabled={busy} onClick={()=>setHeight(n=>n+160)}>延伸畫布</button></div>
-    <div data-practice-scratchpad className="relative overflow-hidden rounded-xl border border-border-subtle bg-page-bg" style={{height}}>
-      <DrawCanvas initialDrawData={ink} calcSpaceHeight={height} activeTool={tool} activeColor={color} activeWidth={width} readOnly={busy}
-        onSaveDrawData={data=>{request.current=null;setInk(data);}}/>
-    </div>
-    <FloatingPenToolbar/>
+    <PracticeWorksheet label="訂正草稿" content={question.content} draft={{answer:null,ink:ink??undefined}} readOnly={busy}
+      onInk={data=>{request.current=null;setInk(data);}} />
     {error&&<p role="alert" className="text-status-eraser">{error}</p>}
     <div className="flex flex-wrap gap-2"><button className={button} type="button" onClick={()=>void save()} disabled={busy||!ink?.strokes.length}>保存訂正快照</button>
       <button className={button} type="button" onClick={onCancel} disabled={busy}>取消</button></div>
@@ -192,12 +185,10 @@ export function PracticeRunEntryHistory({path,question,revealed,hasExtension,bla
       {phase==='review'?new Date(snapshot.capturedAt).toLocaleString():time(snapshot.activeMs)} · {reasons[snapshot.reason]}{snapshot.verified?'':' · 未驗證'}
     </button>)}{snapshotCursor&&<button className={button} disabled={loading} onClick={()=>void page('snapshots')}>更多草稿</button>}</div>}
     {!editingCorrection&&selected&&(selected.digest?ink?<div key={selected.snapshotId} className="space-y-2">
-      <div className="overflow-auto rounded-xl border border-border-subtle bg-page-bg">
-        <div className="relative" style={{height:ink.calcSpaceHeight??360}}><DrawCanvas initialDrawData={ink} calcSpaceHeight={ink.calcSpaceHeight??360} readOnly/></div>
-      </div>
+      <PracticeWorksheet label="草稿快照" content={question.content} draft={{answer:null,ink}} readOnly />
       <button className={button} type="button" onClick={()=>downloadPracticeJson(`redolve-${phase}-${selected.snapshotId}`,{entryId:question.id,snapshot:selected,ink})}>匯出這份快照</button>
     </div>:!error&&<p role="status" className="text-text-muted">載入筆跡…</p>:<p className="text-text-muted">這個時間點的草稿是空白。</p>)}
-    {phase==='review'&&revealed&&(editingCorrection?<CorrectionSnapshot path={entryPath} initial={ink} onCancel={()=>setEditingCorrection(false)}
+    {phase==='review'&&revealed&&(editingCorrection?<CorrectionSnapshot question={question} path={entryPath} initial={ink} onCancel={()=>setEditingCorrection(false)}
       onSave={()=>{setEditingCorrection(false);void load();}}/>:
       <button type="button" className={button} onClick={()=>setEditingCorrection(true)}>{ink?'接續這份訂正稿':'新增訂正快照'}</button>)}
     {phase!=='review'&&(!!phaseEvents.length||eventCursor)&&<details><summary className="cursor-pointer font-medium">作答時間軸</summary>

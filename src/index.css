@@ -23,6 +23,12 @@
 .rich-text .katex-error { color: var(--color-text-muted); white-space: pre-wrap; }
 .rich-text-inline { display: inline; white-space: pre-wrap; }
 
+/* Wide equations and tables must pan with their annotations, never underneath them. */
+[data-practice-scratchpad] .rich-text :is(.katex-display, pre, table) {
+  min-width: min-content;
+  overflow: visible;
+}
+
 @theme {
   /* 品牌主色系 (Primary Scales - Light) */
   --color-primary-50: #EEF2FF;

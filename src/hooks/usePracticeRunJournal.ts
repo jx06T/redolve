@@ -122,10 +122,10 @@ export function usePracticeRunJournal(uid:string,setId:string,run:SetRun,initial
     }
     update(id,{ink},!previous.ink?.strokes.length&&ink?.strokes.length?'firstStroke':undefined);
   }
-  function clearInk(id:string) {
+  function clearInk(id:string,ink:RunDraft['ink']) {
     const timed=document.hidden?get(id):tick(id);
     capture(id,'clear',timed);
-    update(id,{...timed,ink:undefined});
+    update(id,{...timed,ink});
   }
 
   useEffect(()=>{

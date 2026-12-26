@@ -21,11 +21,18 @@ export interface PracticeAttempt {
 }
 export type AttemptReply = { id: string; attempt?: PracticeAttempt; error?: { status: number; message: string } };
 export const practiceRefPath = (ref: PersonalQuestionRef) => ref.kind === 'owned' ? `/problem/${encodeURIComponent(ref.itemId)}` : `/saved/${encodeURIComponent(ref.savedRefId)}`;
+export function isChoiceQuestion(content: LearningContent) {
+  return content.questionType === 'single_choice' || content.questionType === 'multiple_choice';
+}
+
+export function hasChoiceKey(content: LearningContent) {
+  return isChoiceQuestion(content) && content.correctAnswer?.kind === 'choice';
+}
+
 export function gradePractice(content: LearningContent, input: LearningAnswer, selfResult?: string): { answer: LearningAnswer; result: 'correct' | 'incorrect'; gradingMethod: 'automatic' | 'self' } {
   const answer = validateLearningData({ content, personal: { originalAnswer: input, errorReasons: [] } }).personal.originalAnswer;
   const key = content.correctAnswer;
-  const automatic = ['single_choice', 'multiple_choice'].includes(content.questionType) && key?.kind === 'choice';
-  if (automatic) {
+  if (isChoiceQuestion(content) && key?.kind === 'choice') {
     if (answer?.kind !== 'choice' || !answer.optionIds.length || content.questionType === 'single_choice' && answer.optionIds.length !== 1)
       throw Error('請選擇有效的作答選項');
     const correct = [...new Set(key.optionIds)].sort().join('\0') === [...new Set(answer.optionIds)].sort().join('\0');
