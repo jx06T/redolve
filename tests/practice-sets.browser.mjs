@@ -7,7 +7,8 @@ try {
   const submissions=[],keyRequests=[],errors=[];
   let list=[],set,run,completed;
   let journalMode=false,lockedEntries,extendedEntries;
-  const snapshots=new Map(),events=new Map();
+  const snapshots=new Map(),events=new Map(),reviews=new Map();
+  let failReview=false;
   const question={id:'entry1',questionId:'text:q1',revisionId:null,origin:'ai',weaknessIds:[],tags:['代數'],explanation:'計算結果為五。',imageUrl:null,
     content:{ocrText:'計算 2+3',questionType:'single_choice',options:[{id:'A',label:'A',text:'5'},{id:'B',label:'B',text:'6'}],correctAnswer:{kind:'choice',optionIds:['A']}}};
   await context.route(url=>['fonts.googleapis.com','fonts.gstatic.com'].includes(url.hostname),route=>route.abort());
@@ -53,7 +54,17 @@ try {
       result={items:[...snapshots.values()].reverse().filter(s=>(s.phase??'official')===phase).map(({ink,...snapshot})=>snapshot),nextCursor:null};
     }
     else if(path.endsWith('/assets/ink-digest'))result=[...snapshots.values()].find(s=>s.ink?.strokes.length).ink;
-    else if(path.endsWith('/review'))result=method==='PUT'?{...route.request().postDataJSON(),version:1}:{reflection:null,cause:null,version:0};
+    else if(path.endsWith('/review')){
+      const prior=reviews.get(path)??{reflection:null,cause:null,version:0};
+      if(method==='PUT'){
+        if(failReview)return route.fulfill({status:503,json:{error:{message:'檢討暫時無法儲存'}}});
+        const headers=route.request().headers();
+        if(prior.version)assert.equal(headers['if-match'],'"'+prior.version+'"');
+        else assert.equal(headers['if-none-match'],'*');
+        reviews.set(path,{...prior,...route.request().postDataJSON(),version:prior.version+1});
+      }
+      result=reviews.get(path)??prior;
+    }
     else if(set&&path.endsWith(`/practice-sets/${set.id}`))result=set;
     await route.fulfill({json:result});
   });
@@ -168,11 +179,26 @@ try {
   await page.getByRole('button',{name:'上一題',exact:true}).click();
   assert.ok(await page.getByRole('radio',{name:'B 6'}).isChecked());
   await page.getByRole('radio',{name:'A 5'}).check();
+  const reflection=page.getByLabel('我的逐題檢討');
+  assert.equal(await reflection.count(),0);
   await page.getByRole('button',{name:'結束延長'}).click();
   await page.getByText('正解',{exact:false}).waitFor();
   assert.deepEqual(lockedEntries.entry1.answer,{kind:'choice',optionIds:['B']});
   assert.deepEqual(extendedEntries.entry1.answer,{kind:'choice',optionIds:['A']});
   assert.ok(await page.getByRole('radio',{name:'B 6'}).isChecked());
+  await reflection.fill('忘了核對選項');
+  const next=page.getByRole('button',{name:'下一題',exact:true});
+  failReview=true;
+  await next.click();
+  await page.getByText('檢討暫時無法儲存',{exact:true}).waitFor();
+  assert.equal(await reflection.inputValue(),'忘了核對選項');
+  failReview=false;
+  await next.click();
+  await page.getByRole('button',{name:'答對',exact:true}).click();
+  await reflection.fill('先寫下單位');
+  await page.getByRole('button',{name:'上一題',exact:true}).click();
+  await page.waitForFunction(()=>document.querySelector('textarea:not([readonly])')?.value==='忘了核對選項');
+  await reflection.fill('先驗算再勾選');
   await page.getByRole('button',{name:'確認提交'}).click();
   await page.getByRole('heading',{name:'練習完成'}).waitFor();
   await page.waitForFunction(()=>document.body.textContent.includes('練習完成'));
@@ -186,6 +212,8 @@ try {
   assert.ok(Math.abs(rotated[0]-120)<2 && Math.abs(rotated[1]-35)<2,'scaled pen uses original paper coordinates');
   await page.getByRole('region',{name:'草稿快照'}).getByText('計算 2+3',{exact:true}).waitFor();
   await page.getByRole('button',{name:'我的檢討'}).click();
+  await page.waitForFunction(()=>document.querySelector('textarea')?.value==='先驗算再勾選');
+  assert.equal([...reviews.entries()].find(([path])=>path.endsWith('/entries/entry2/review'))?.[1].reflection,'先寫下單位');
   await page.getByLabel('我的逐題檢討').fill('先算加法，再檢查選項。');
   await page.getByLabel('為何卡住（選填）').fill('把兩個條件混在一起。');
   await page.getByRole('button',{name:'儲存檢討'}).click();

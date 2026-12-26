@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import type { DrawData } from '../types';
 import { displayAnswer } from '../types/learning';
 import type { SetEntry } from '../types/practiceSet';
@@ -46,42 +46,57 @@ export function PracticeRunTimeline({path,questions}: {path:string;questions:Set
   </section>;
 }
 
-export function PracticeRunReview({path,label,showCause=false}: {path:string;label:string;showCause?:boolean}) {
+export function PracticeRunReview({path,label,showCause=false,flushRef}: {
+  path:string;label:string;showCause?:boolean;flushRef?:Ref<()=>Promise<boolean>>;
+}) {
   const [version,setVersion]=useState<number|null>(null),[value,setValue]=useState(''),[message,setMessage]=useState(''),[busy,setBusy]=useState(false);
   const [cause,setCause]=useState('');
   const [newVersion,setNewVersion]=useState<RunReview|null>(null);
+  const [original,setOriginal]=useState<RunReview|null>(null);
+  const dirty=!!original&&(value.trim()!==(original.reflection??'').trim()||showCause&&cause.trim()!==(original.cause??'').trim());
   const scope=useRef<AbortController|null>(null);
   function read() {
     scope.current?.abort();
     const controller=new AbortController();
     scope.current=controller;
-    setMessage('');setBusy(true);
+    setMessage('');setBusy(true);setOriginal(null);setVersion(null);setValue('');setCause('');setNewVersion(null);
     void api<RunReview>(path,'GET',undefined,controller.signal).then(review=>{
-      setVersion(review.version);setValue(review.reflection??'');setCause(review.cause??'');
+      if(controller.signal.aborted)return;
+      setOriginal(review);setVersion(review.version);setValue(review.reflection??'');setCause(review.cause??'');
     }).catch(e=>{if(!controller.signal.aborted)setMessage(e.message);}).finally(()=>{if(!controller.signal.aborted)setBusy(false);});
   }
   useEffect(()=>{read();return()=>scope.current?.abort();},[path]);
   async function save(remove=false) {
-    if(version===null||busy)return;
+    if(version===null||busy||newVersion)return false;
+    if(!remove&&!value.trim()&&!cause.trim()){
+      setMessage('要移除已儲存的內容，請使用刪除檢討。');
+      return false;
+    }
     setBusy(true);setMessage('');setNewVersion(null);
     const signal=scope.current?.signal;
     try{
       const saved=await api<RunReview>(path,remove?'DELETE':'PUT',remove?undefined:{reflection:value,...(showCause?{cause}:{})},signal,
         version?{'If-Match':`"${version}"`}:{'If-None-Match':'*'});
-      setVersion(saved.version);setMessage(remove?'已刪除':'已儲存');
-      if(remove){setValue('');setCause('');}
+      if(signal?.aborted)return false;
+      setOriginal(saved);setVersion(saved.version);setMessage(remove?'已刪除':'已儲存');
+      setValue(saved.reflection??'');setCause(saved.cause??'');
+      return true;
     }catch(e){
-      if(signal?.aborted)return;
+      if(signal?.aborted)return false;
       setMessage((e as Error).message);
       if(e instanceof SharingApiError&&e.status===412){
         try{setNewVersion(await api<RunReview>(path,'GET',undefined,signal));}catch{/* Keep the edited text so the user can retry. */}
       }
+      return false;
     }finally{if(!signal?.aborted)setBusy(false);}
   }
+  useImperativeHandle(flushRef,()=>async()=>!dirty||save());
   return <section className="space-y-2 rounded-xl bg-page-bg p-3">
-    <label className="block">{label}<textarea rows={4} maxLength={16000} value={value} onChange={e=>setValue(e.target.value)}
+    <label className="block">{label}<textarea rows={flushRef?2:4} maxLength={16000} value={value}
+      placeholder={flushRef?'這題卡在哪一步？下次怎麼檢查？（選填）':undefined}
+      onChange={e=>{setValue(e.target.value);setMessage('');}}
       className="mt-2 block w-full rounded-xl border border-border-subtle bg-surface p-3" disabled={version===null||busy}/></label>
-    {showCause&&<label className="block">為何卡住（選填）<textarea rows={2} maxLength={2000} value={cause} onChange={e=>setCause(e.target.value)}
+    {showCause&&<label className="block">為何卡住（選填）<textarea rows={2} maxLength={2000} value={cause} onChange={e=>{setCause(e.target.value);setMessage('');}}
       className="mt-2 block w-full rounded-xl border border-border-subtle bg-surface p-3" disabled={version===null||busy}/></label>}
     {newVersion&&<div className="space-y-2"><p className="text-text-muted">伺服器上的版本</p>
       <RichText text={newVersion.reflection||'已刪除'} />
@@ -89,10 +104,10 @@ export function PracticeRunReview({path,label,showCause=false}: {path:string;lab
       <button className={button} onClick={()=>{setVersion(newVersion.version);setNewVersion(null);setMessage('已保留編輯中的文字，可再次儲存');}}>保留我的文字並選用新版號</button>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      <button className={button} disabled={busy||version===null||(!value.trim()&&!cause.trim())||!!newVersion} onClick={()=>void save()}>儲存檢討</button>
-      <button className={button} disabled={busy||!version||!!newVersion} onClick={()=>void save(true)}>刪除檢討</button>
+      {!flushRef&&<button className={button} disabled={busy||version===null||(!value.trim()&&!cause.trim())||!!newVersion} onClick={()=>void save()}>儲存檢討</button>}
+      {!!version&&(!flushRef||!value.trim())&&<button className={button} disabled={busy||!!newVersion} onClick={()=>void save(true)}>刪除檢討</button>}
       {version===null&&message&&<button className={button} onClick={read}>重試</button>}
-      <span className="text-xs text-text-muted" role="status">{busy?'處理中…':message}</span>
+      <span className="text-xs text-text-muted" role="status">{busy?'處理中…':message||(flushRef&&dirty?'切題或提交時自動儲存':'')}</span>
     </div>
   </section>;
 }

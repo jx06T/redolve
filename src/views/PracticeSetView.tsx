@@ -8,6 +8,7 @@ import { PracticeWorksheet, type AnswerMode } from '../components/PracticeWorksh
 import { PracticeImage } from '../components/PracticeQuestionCard';
 import { PracticeSetHistory } from '../components/PracticeSetHistory';
 import { PracticeSetRunResult } from '../components/PracticeSetRunResult';
+import { PracticeRunReview } from '../components/PracticeRunHistoryPanel';
 import { displayAnswer, type LearningAnswer } from '../types/learning';
 import type { DrawData, TaxonomyNode } from '../types';
 import type { PracticeSet, PracticeSetSummary, SetEntry, SetRun } from '../types/practiceSet';
@@ -51,6 +52,7 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExten
   const [set,setSet]=useState(initialSet),[index,setIndex]=useState(initialIndex),[review,setReview]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[done,setDone]=useState<SetRun|null>(run.completedAt?run:null),[now,setNow]=useState(Date.now());
   const [history,setHistory]=useState(run.history);
   const submission=useRef<Record<string,unknown>[]|null>(null),lock=useRef(false);
+  const flushReview=useRef<()=>Promise<boolean>>(null);
   const entry=set.questions[index];
   const path=runPath(set.id,run.id);
   const extending=!!history?.extensionStartedAt&&!history.extensionLockedAt;
@@ -64,16 +66,20 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExten
   const {drafts}=journal, draft=entry?(drafts[entry.id]||blank()):blank();
   const savePosition=(next:number,state=history)=>{if(state&&!done)void putRunSession(uid,{set:initialSet,run:{...run,history:state},index:next}).catch(e=>setError(e.message));};
   const canEdit=!review&&(extending||!history?.lockedAt&&remaining!==0);
-  const navigate=(next:number)=>{
-    if(next===index)return;
-    const target=set.questions[next];
-    if(canEdit){if(entry)journal.leave(entry.id);if(target)journal.enter(target.id);}
-    setIndex(next);savePosition(next);
-  };
   const transition=async(action:()=>Promise<void>)=>{
     if(lock.current||done)return;
     lock.current=true;setBusy(true);setError('');
-    try{await action();}catch(e){setError((e as Error).message);}finally{lock.current=false;setBusy(false);}
+    try{
+      if(flushReview.current && !await flushReview.current())return;
+      await action();
+    }catch(e){setError((e as Error).message);}finally{lock.current=false;setBusy(false);}
+  };
+  const navigate=(next:number)=>{
+    if(next===index)return;
+    if(review)return void transition(async()=>{setIndex(next);savePosition(next);});
+    const target=set.questions[next];
+    if(canEdit){if(entry)journal.leave(entry.id);if(target)journal.enter(target.id);}
+    setIndex(next);savePosition(next);
   };
   const adopt=(state:RunHistoryState,next=index)=>{setHistory(state);savePosition(next,state);};
   const reveal=async(state?:RunHistoryState,entries?:Record<string,OfficialAnswer>)=>{
@@ -119,19 +125,15 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExten
   },[expired,run.id]);
   const skipped=(q:SetEntry,d:RunDraft)=>automatic(q)?!d.answer||d.answer.kind==='choice'&&!d.answer.optionIds.length:!!d.skipped||!d.answer&&!d.ink?.strokes.length&&!d.selfResult;
   const finish=async()=>{
-    if(lock.current)return;setError('');
     if(set.questions.some(q=>{const d=drafts[q.id]||blank();return !automatic(q)&&!skipped(q,d)&&!d.selfResult;})){setError('請先為非選擇題確認答對、答錯或略過。');return;}
-    lock.current=true;setBusy(true);
-    try{
-      if(!submission.current){
-        const latest=run.history?await api<SetRun>(runPath(set.id,run.id)):run;
-        const submitted=new Set(latest.responses?.map(response=>response.entryId));
-        submission.current=set.questions.filter(q=>!submitted.has(q.id)).map(q=>{const d=drafts[q.id]||blank();return {id:crypto.randomUUID(),runId:run.id,entryId:q.id,answer:d.answer,selfResult:d.selfResult,skipped:skipped(q,d),durationMs:d.durationMs,revisits:d.revisits,answerChanges:d.answerChanges,usedOriginalImage:d.usedOriginalImage,answeredAt:d.answeredAt??new Date().toISOString(),timezone:Intl.DateTimeFormat().resolvedOptions().timeZone};});
-      }
-      for(const response of submission.current)await api(`/${set.id}/attempts`,'POST',response);
-      const result=await api<SetRun>(`/${set.id}/runs/${run.id}/complete`,'POST');setDone(result);
-      if(run.history)await clearRunSession(uid,set.id,run.id);
-    }catch(e){setError((e as Error).message);}finally{lock.current=false;setBusy(false);}
+    if(!submission.current){
+      const latest=run.history?await api<SetRun>(path):run;
+      const submitted=new Set(latest.responses?.map(response=>response.entryId));
+      submission.current=set.questions.filter(q=>!submitted.has(q.id)).map(q=>{const d=drafts[q.id]||blank();return {id:crypto.randomUUID(),runId:run.id,entryId:q.id,answer:d.answer,selfResult:d.selfResult,skipped:skipped(q,d),durationMs:d.durationMs,revisits:d.revisits,answerChanges:d.answerChanges,usedOriginalImage:d.usedOriginalImage,answeredAt:d.answeredAt??new Date().toISOString(),timezone:Intl.DateTimeFormat().resolvedOptions().timeZone};});
+    }
+    for(const response of submission.current)await api(`/${set.id}/attempts`,'POST',response);
+    const result=await api<SetRun>(`${path}/complete`,'POST');setDone(result);
+    if(run.history)await clearRunSession(uid,set.id,run.id);
   };
   if(done)return <section className="space-y-4 rounded-2xl border border-border-subtle bg-surface p-5">
     <h2 className="text-lg font-semibold">練習完成</h2><PracticeSetRunResult set={set} run={done} /><button className={primary} onClick={onExit}>返回題組</button>
@@ -151,7 +153,7 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExten
   </section>;
   const frozen=busy||!canEdit;
   let autoResult:string|undefined;if(review&&automatic(entry)&&draft.answer){try{autoResult=gradePractice(entry.content,draft.answer).result;}catch{}}
-  return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2 pr-14"><h2 className="min-w-0 break-words font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`${extending?'延長作答 · ':''}第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&!extending&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={()=>void exit()}>離開練習</button></div>
+  return <div className="space-y-4 pb-20"><div className="flex flex-wrap items-center justify-between gap-2 pr-14"><h2 className="min-w-0 break-words font-semibold">{set.title}</h2><span className="text-sm text-text-muted">{review?'核對答案':`${extending?'延長作答 · ':''}第 ${index+1}／${set.questions.length} 題`}{remaining!==null&&!review&&!extending&&` · ${Math.floor(remaining/60)}:${String(remaining%60).padStart(2,'0')}`}</span><button className={button} disabled={busy} onClick={()=>void transition(exit)}>離開練習</button></div>
     <div className="flex flex-wrap gap-1.5">{set.questions.map((q,i)=><button key={q.id} disabled={busy||!!submission.current} aria-current={i===index?'step':undefined} className={'size-10 rounded-xl border border-border-subtle text-xs '+(i===index?'bg-primary/15 text-primary':drafts[q.id]?.answer?'bg-status-resolved/10':'bg-surface')} onClick={()=>navigate(i)}>{i+1}</button>)}</div>
     <SetQuestion key={`${extending?'extension':'official'}:${entry.id}`} entry={entry} draft={draft} change={patch=>{
       if(!submission.current&&(!frozen||review))journal.update(entry.id,patch,'confidence' in patch?'confidence':undefined);
@@ -160,9 +162,11 @@ function SetPractice({initialSet,run,uid,initialIndex,initialDrafts,initialExten
       changeInk={(ink,erased)=>{if(!frozen)journal.updateInk(entry.id,ink,erased);}} clearInk={ink=>{if(!frozen)journal.clearInk(entry.id,ink);}}
       review={review} frozen={frozen} showTags={!set.settings.hideTags} showAnswer={!history&&!set.settings.hideAnswers} showHints={!set.settings.hideHints} showConfidence={!!history&&!extending&&!review&&!history.lockedAt}/>
     {autoResult&&<p className={autoResult==='correct'?'text-status-resolved':'text-status-eraser'}>{autoResult==='correct'?'答對':'答錯'}</p>}
+    {review&&history?.revealedAt&&<PracticeRunReview key={entry.id} flushRef={flushReview}
+      path={`${path}/entries/${encodeURIComponent(entry.id)}/review`} label="我的逐題檢討" />}
     {error&&<p role="alert" className="text-status-eraser text-sm">{error}</p>}
     {history&&<p className="text-xs text-text-muted" role="status">{journal.localError||(official.syncStatus==='saved'?'歷程已同步':official.syncStatus==='pending'?'待同步':'同步失敗')}{(journal.localError||official.syncStatus==='failed')&&<button type="button" className="ml-2 underline" onClick={()=>{journal.retry();official.retry();}}>重試</button>}</p>}
-    <div className="sticky bottom-16 md:bottom-2 z-10 grid grid-cols-3 gap-2 rounded-2xl border border-border-subtle bg-surface p-2"><button className={button} disabled={index===0||busy||!!submission.current} onClick={()=>navigate(index-1)}>上一題</button><button className={button} disabled={index===set.questions.length-1||busy||!!submission.current} onClick={()=>navigate(index+1)}>下一題</button><button className={primary} disabled={busy} onClick={()=>review?void finish():extending?void closeExtension():history?.lockedAt?void transition(()=>reveal(history)):void closeOfficial()}>{busy?'儲存中…':review?submission.current?'重試儲存':'確認提交':extending?'結束延長':history?.lockedAt?'核對答案':history?.deadlineAt?'結束正式作答':history?'交卷並核對':'核對答案'}</button></div>
+    <div className="sticky bottom-16 md:bottom-2 z-10 grid grid-cols-3 gap-2 rounded-2xl border border-border-subtle bg-surface p-2"><button className={button} disabled={index===0||busy||!!submission.current} onClick={()=>navigate(index-1)}>上一題</button><button className={button} disabled={index===set.questions.length-1||busy||!!submission.current} onClick={()=>navigate(index+1)}>下一題</button><button className={primary} disabled={busy} onClick={()=>review?void transition(finish):extending?void closeExtension():history?.lockedAt?void transition(()=>reveal(history)):void closeOfficial()}>{busy?'儲存中…':review?submission.current?'重試儲存':'確認提交':extending?'結束延長':history?.lockedAt?'核對答案':history?.deadlineAt?'結束正式作答':history?'交卷並核對':'核對答案'}</button></div>
   </div>;
 }
 
